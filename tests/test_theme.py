@@ -50,6 +50,24 @@ class RasterTests(unittest.TestCase):
         self.assertEqual(a, 255)
         self.assertTrue(120 <= r <= 135 and 120 <= b <= 135 and g == 0)
 
+    def test_stretch_repeats_the_middle_and_keeps_the_edges(self):
+        rows = [bytes([1, 2, 3, 4, 5]), bytes([6, 7, 8, 9, 10]), bytes([11, 12, 13, 14, 15])]
+        out = theme.stretch_rows(rows, 1, 8, 5)
+        self.assertEqual(out[0], bytes([1, 2, 3, 3, 3, 3, 4, 5]))
+        self.assertEqual([row[0] for row in out], [1, 6, 6, 6, 11])
+        self.assertEqual(theme.stretch_rows(rows, 1, 3, 2), rows)      # never shrinks
+
+    def test_stretched_png_is_the_same_box_only_bigger(self):
+        box = theme.Raster(12, 12).round_rect(0, 0, 12, 12, 4, "#336699")
+        small = decode(box.png())[2]
+        w, h, big = decode(box.png(stretch=(40, 30)))
+        self.assertEqual((w, h), (40, 30))
+        self.assertEqual(theme.png_size(box.png("#000000", stretch=(40, 30))), (40, 30))
+        for y, sy in ((0, 0), (3, 3), (15, 6), (29, 11)):              # corners and edges kept
+            self.assertEqual(big[y][:6], small[sy][:6])
+            self.assertEqual(big[y][-6:], small[sy][-6:])
+        self.assertEqual(big[15][20], (0x33, 0x66, 0x99, 255))         # middle is the fill
+
     def test_every_icon_draws_something(self):
         for name in theme.ICONS:
             ras = theme.draw_icon(name, 20, "#ffffff")

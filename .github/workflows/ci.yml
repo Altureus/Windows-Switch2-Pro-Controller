@@ -31,6 +31,9 @@ jobs:
       - name: Open every page of the control panel
         run: python procon2/gui.py --selftest
 
+      - name: Time the window and each page
+        run: python tools/profile_ui.py
+
       - name: Build Switch2ProBridge.exe
         shell: cmd
         run: build_exe.bat

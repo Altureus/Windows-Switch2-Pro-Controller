@@ -110,6 +110,33 @@ class WindowTests(GuiTestBase):
         self.assertEqual(set(app.w.pages), {key for key, _l, _i in gui.PAGES})
         self.assertTrue(app.status.connected)
 
+    def test_stretched_boxes_have_a_uniform_middle_and_keep_their_minimum_size(self):
+        """A 9-slice image is enlarged by repeating its middle column and row, which is
+        only right if the columns and rows around the middle are all the same."""
+        app = self.make_app()
+        t = app.theme
+        self.assertIn("card", t.stretch)
+        for name, (width, height) in t.stretch.items():
+            ras = t.ras[name]
+            cell = lambda x, y: ras.buf[(y * ras.w + x) * 4:(y * ras.w + x) * 4 + 4]  # noqa: E731
+            mx, my = ras.w // 2, ras.h // 2
+            if width > ras.w:
+                for y in range(ras.h):
+                    self.assertEqual(cell(mx - 1, y), cell(mx, y), name)
+                    self.assertEqual(cell(mx + 1, y), cell(mx, y), name)
+            if height > ras.h:
+                for x in range(ras.w):
+                    self.assertEqual(cell(x, my - 1), cell(x, my), name)
+                    self.assertEqual(cell(x, my + 1), cell(x, my), name)
+        self.assertGreaterEqual(t.on("card", "bg").width(), t.px(256))
+        from tkinter import ttk
+        card = ttk.Frame(app.root, style="Card.TFrame")
+        button = ttk.Button(app.root, text="OK", style="card.Plain.TButton")
+        app.root.update_idletasks()
+        self.assertLess(card.winfo_reqwidth(), t.px(60))               # not the image's 256
+        self.assertLess(button.winfo_reqwidth(), t.px(90))             # not the image's 128
+        self.assertLess(button.winfo_reqheight(), t.px(45))
+
     def test_only_the_first_page_is_built_at_launch(self):
         app = self.make_app()
         self.assertEqual(set(app.w.pages), {"home"})

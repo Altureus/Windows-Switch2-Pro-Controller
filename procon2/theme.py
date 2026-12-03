@@ -130,6 +130,25 @@ def sd_outline(sdf, width):
     return out
 
 
+def stretch_rows(rows, bpp, width, height):
+    """Enlarge a 9-slice image (rows of `bpp`-byte pixels) to at least width x height
+    by repeating its middle column and middle row.
+
+    ttk fills the middle of a 9-slice element by TILING the image's centre. Our
+    rounded boxes are drawn as small as possible, which leaves a centre only a few
+    pixels across: a single card then costs tens of thousands of tiny draws on every
+    repaint. A big centre takes a handful. The stretched image draws exactly the same."""
+    have = len(rows[0]) // bpp
+    if width > have:
+        mid = (have // 2) * bpp
+        pad = width - have
+        rows = [row[:mid] + row[mid:mid + bpp] * pad + row[mid:] for row in rows]
+    if height > len(rows):
+        mid = len(rows) // 2
+        rows = rows[:mid] + [rows[mid]] * (height - len(rows)) + rows[mid:]
+    return rows
+
+
 class Raster:
     """An RGBA canvas you fill with signed-distance shapes, then export as PNG."""
 
@@ -191,25 +210,27 @@ class Raster:
         return self
 
     # -- export ---------------------------------------------------------------
-    def png(self, backdrop=None):
+    def png(self, backdrop=None, stretch=None):
         """PNG bytes. With a backdrop colour the image is flattened onto it and written
         fully opaque (RGB) -- opaque images take Tk's fast drawing path, while images
-        with soft alpha make it read the screen back for every draw."""
-        raw = bytearray()
+        with soft alpha make it read the screen back for every draw.
+
+        stretch=(width, height) enlarges a 9-slice image by repeating its middle column
+        and row (see stretch_rows)."""
+        rows = []
         buf, w = self.buf, self.w
         if backdrop is None:
             for y in range(self.h):
-                raw.append(0)                               # filter: none
                 row = buf[y * w * 4:(y + 1) * w * 4]
-                raw.extend(min(255, max(0, int(v * 255.0 + 0.5))) for v in row)
-            color_type = 6
+                rows.append(bytes(min(255, max(0, int(v * 255.0 + 0.5))) for v in row))
+            color_type, bpp = 6, 4
         else:
             # This runs for every pixel of every image at startup, so the two common
             # cases (untouched pixel, fully covered pixel) skip the blending maths.
             back = bytes(hex_rgb(backdrop))
             br, bg, bb = (v / 255.0 for v in back)
             for y in range(self.h):
-                raw.append(0)
+                raw = bytearray()
                 i = y * w * 4
                 for _x in range(w):
                     a = buf[i + 3]
@@ -225,15 +246,20 @@ class Raster:
                         raw.append(int((buf[i + 1] * a + bg * k) * 255.0 + 0.5))
                         raw.append(int((buf[i + 2] * a + bb * k) * 255.0 + 0.5))
                     i += 4
-            color_type = 2
+                rows.append(bytes(raw))
+            color_type, bpp = 2, 3
+        if stretch:
+            rows = stretch_rows(rows, bpp, *stretch)
+        width, height = len(rows[0]) // bpp, len(rows)
+        raw = b"".join(b"\x00" + row for row in rows)       # filter byte 0: none
 
         def chunk(tag, data):
             body = tag + data
             return struct.pack(">I", len(data)) + body + struct.pack(">I", zlib.crc32(body))
 
         return (b"\x89PNG\r\n\x1a\n"
-                + chunk(b"IHDR", struct.pack(">IIBBBBB", self.w, self.h, 8, color_type, 0, 0, 0))
-                + chunk(b"IDAT", zlib.compress(bytes(raw), 1))
+                + chunk(b"IHDR", struct.pack(">IIBBBBB", width, height, 8, color_type, 0, 0, 0))
+                + chunk(b"IDAT", zlib.compress(raw, 1))
                 + chunk(b"IEND", b""))
 
     def stamp(self, other, ox, oy):
@@ -331,6 +357,11 @@ _UI_BOLD_FONTS = ("Segoe UI Semibold", "Inter SemiBold", "Inter", "DejaVu Sans")
 _MONO_FONTS = ("Cascadia Mono", "Consolas", "JetBrains Mono", "DejaVu Sans Mono", "Courier New")
 
 # kind -> (design pixel size, bold?)
+# Sizes (design px) the 9-slice boxes are enlarged to when they become images; see
+# stretch_rows(). Big enough that a control is one or two draws and a card a handful.
+CONTROL_GROW = (128, 48)
+PANEL_GROW = (256, 256)
+
 _FONT_KINDS = {
     "title": (22, True), "heading": (15, True), "subheading": (13, True),
     "body": (13, False), "bold": (13, True), "small": (12, False), "tiny": (11, False),
@@ -409,6 +440,7 @@ class Theme:
         c["tester_body"] = mix(c["card"], c["inset"], 0.6)
         self.s = max(0.75, float(scale))
         self.ras = {}             # name -> Raster (the source shapes)
+        self.stretch = {}         # name -> (width, height) a 9-slice shape is enlarged to
         self._photos = {}         # (name, backdrop colour or None) -> PhotoImage
         self.name = f"s2pro-{self.mode}-{round(self.s * 100)}"
 
@@ -458,7 +490,8 @@ class Theme:
         photo = self._photos.get(key)
         if photo is None:
             photo = self._photos[key] = self._tk.PhotoImage(
-                master=self.root, data=base64.b64encode(self.ras[name].png(color)))
+                master=self.root, data=base64.b64encode(
+                    self.ras[name].png(color, stretch=self.stretch.get(name))))
         return photo
 
     def alpha(self, name):
@@ -488,10 +521,12 @@ class Theme:
                 "active", self.on(f"i_{icon}_text", "nav_hover"))
 
     # -- shapes ---------------------------------------------------------------
-    def _box(self, key, fill, border=None, radius=8, alpha=1.0, size=None):
-        """A stretchable (9-slice) rounded box."""
+    def _box(self, key, fill, border=None, radius=8, alpha=1.0, size=None, grow=CONTROL_GROW):
+        """A stretchable (9-slice) rounded box. It is drawn small and enlarged to `grow`
+        (design px) when it becomes an image, so ttk has a big centre to fill with."""
         r = self.px(radius)
         n = size or (2 * r + self.px(6))
+        self.stretch[key] = (self.px(grow[0]), self.px(grow[1]))
         ras = Raster(n, n)
         bw = max(1, self.px(1))
         if border and fill:
@@ -508,12 +543,12 @@ class Theme:
         c, px, ras = self.c, self.px, self.ras
 
         # cards and banners
-        self._box("card", c["card"], c["card_border"], 12)
-        self._box("inset", c["inset"], c["inset_border"], 9)
+        self._box("card", c["card"], c["card_border"], 12, grow=PANEL_GROW)
+        self._box("inset", c["inset"], c["inset_border"], 9, grow=PANEL_GROW)
         for kind, tint in (("info", "accent"), ("warning", "warning"), ("danger", "danger"),
                            ("success", "success")):
             soft = c[f"{'accent' if kind == 'info' else kind}_soft"]
-            self._box(f"banner_{kind}", soft, mix(soft, c[tint], 0.35), 10)
+            self._box(f"banner_{kind}", soft, mix(soft, c[tint], 0.35), 10, grow=PANEL_GROW)
 
         # buttons
         border = c["control_border"]
@@ -533,7 +568,7 @@ class Theme:
         self._box("ghost_disabled", None, None, 8)
 
         # segmented control + navigation
-        self._box("seg_track", c["inset"], c["inset_border"], 10)
+        self._box("seg_track", c["inset"], c["inset_border"], 10, grow=PANEL_GROW)
         self._box("seg", None, None, 7)
         self._box("seg_hover", mix(c["inset"], c["control_hover"], 0.7), None, 7)
         self._box("seg_sel", c["accent"], None, 7)
@@ -546,6 +581,7 @@ class Theme:
             sel.round_rect(px(1), px(1), n - px(1), n - px(1), px(7), c["nav_sel"])
         sel.round_rect(0, px(9), px(3), n - px(9), px(1.5), c["accent"])
         ras["nav_sel"] = sel
+        self.stretch["nav_sel"] = self.stretch["nav"]
 
         # combobox field
         self._box("field", c["control"], border, 7)
@@ -569,6 +605,7 @@ class Theme:
         # slider (dead zone)
         tw, th = px(16), px(4)
         ras["trough"] = Raster(tw, th).round_rect(0, 0, tw, th, th / 2.0, c["switch_off"])
+        self.stretch["trough"] = (px(CONTROL_GROW[0]), 0)      # sideways only
         k = px(18)
         for key, ring in (("slider", c["accent"]), ("slider_hover", c["accent_hover"]),
                           ("slider_press", c["accent_press"])):
@@ -673,6 +710,12 @@ class Theme:
                     min(right, (ras.w - 2) // 2), min(bottom, (ras.h - 2) // 2))
         return max(0, min(wanted, limit))
 
+    def _nine(self, name, wanted):
+        """element_create options for a 9-slice image: the border, and a minimum size
+        equal to the small drawing (the stretched image must not become the minimum)."""
+        ras = self.ras[name]
+        return {"border": self._slice(name, wanted), "width": ras.w, "height": ras.h}
+
     def _define_styles(self, style):
         c, px, on = self.c, self.px, self.on
         el = style.element_create
@@ -688,8 +731,8 @@ class Theme:
         style.configure("TFrame", background=c["bg"])
 
         def panel(name, shape, backdrop, border):
-            el(f"{name}.bg", "image", on(shape, backdrop), border=self._slice(shape, px(border)),
-               padding=0, sticky="nsew")
+            el(f"{name}.bg", "image", on(shape, backdrop), padding=0, sticky="nsew",
+               **self._nine(shape, px(border)))
             style.layout(f"{name}.TFrame", [(f"{name}.bg", {"sticky": "nsew"})])
             style.configure(f"{name}.TFrame", background=c[backdrop])
 
@@ -707,7 +750,7 @@ class Theme:
                    ("disabled", on(f"{prefix}_disabled", surf)),
                    ("pressed", on(f"{prefix}_press", surf)),
                    ("active", on(f"{prefix}_hover", surf)),
-                   border=self._slice(prefix, px(9)), padding=0, sticky="nsew")
+                   padding=0, sticky="nsew", **self._nine(prefix, px(9)))
                 style.layout(f"{name}.TButton", [
                     (f"{name}.bg", {"sticky": "nsew", "children": [
                         ("Button.padding", {"sticky": "nsew", "children": [
@@ -736,7 +779,7 @@ class Theme:
         # segmented control (inside a SegTrack) --------------------------------
         el("Seg.bg", "image", on("seg", "inset"),
            ("selected", on("seg_sel", "inset")), ("active", on("seg_hover", "inset")),
-           border=self._slice("seg", px(8)), padding=0, sticky="nsew")
+           padding=0, sticky="nsew", **self._nine("seg", px(8)))
         style.layout("Seg.TRadiobutton", [
             ("Seg.bg", {"sticky": "nsew", "children": [
                 ("Radiobutton.padding", {"sticky": "nsew", "children": [
@@ -749,7 +792,7 @@ class Theme:
         # sidebar navigation ---------------------------------------------------
         el("Nav.bg", "image", on("nav", "side"),
            ("selected", on("nav_sel", "side")), ("active", on("nav_hover", "side")),
-           border=self._slice("nav", (px(10), px(12), px(10), px(12))), padding=0, sticky="nsew")
+           padding=0, sticky="nsew", **self._nine("nav", (px(10), px(12), px(10), px(12))))
         style.layout("Nav.TRadiobutton", [
             ("Nav.bg", {"sticky": "nsew", "children": [
                 ("Radiobutton.padding", {"sticky": "nsew", "children": [
@@ -763,7 +806,7 @@ class Theme:
         # combobox (always on a card) ------------------------------------------
         el("Field.bg", "image", on("field", "card"),
            ("focus", on("field_focus", "card")), ("active", on("field_hover", "card")),
-           border=self._slice("field", px(8)), padding=0, sticky="nsew")
+           padding=0, sticky="nsew", **self._nine("field", px(8)))
         el("Field.arrow", "image", on("i_chevron", "control"),
            ("focus", on("i_chevron", "control")), ("active", on("i_chevron", "control_hover")),
            sticky="")
@@ -788,7 +831,7 @@ class Theme:
 
         # slider (always on a card) --------------------------------------------
         el("Slider.trough", "image", on("trough", "card"),
-           border=self._slice("trough", (px(6), 0, px(6), 0)), padding=0, sticky="ew")
+           padding=0, sticky="ew", **self._nine("trough", (px(6), 0, px(6), 0)))
         el("Slider.slider", "image", on("slider", "card"),
            ("pressed", on("slider_press", "card")), ("active", on("slider_hover", "card")),
            sticky="")
