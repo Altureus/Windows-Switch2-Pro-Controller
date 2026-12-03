@@ -953,10 +953,10 @@ class App:
             w.output_help.config(text=OUTPUT_HELP[self.output_var.get()])
             if native_mode:
                 w.guide.config(text=(
-                    "Steam and games built on SDL 3 know the Switch 2 Pro Controller and use "
-                    "it directly, with its own button names. Games that only take Xbox "
-                    "controllers will not see it: use Steam Input for those, or choose "
-                    "Xbox 360 controller above."))
+                    "For Steam, which knows the Switch 2 Pro Controller: it gets the "
+                    "controller's own button names, the rear buttons and motion. Most other "
+                    "games do not know this controller yet and will not see a gamepad. Use "
+                    "Steam Input for those, or choose Xbox 360 controller above."))
                 w.copy_device.pack_forget()      # there is no XInput device to name
             elif st.slot is not None:
                 w.guide.config(text=(

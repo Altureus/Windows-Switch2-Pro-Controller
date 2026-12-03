@@ -11,6 +11,12 @@ and whether its rumble and player light reach the virtual controller.
 
 A look, not a gate: it always exits 0. Put libusb-1.0.dll next to SDL3.dll; SDL's
 Switch 2 driver talks to the controller's command interface through it.
+
+Which SDL3.dll matters. The standard SDL 3 download for Windows (3.4.22 was tried)
+is built without libusb, and so without the Switch 2 driver: it lists any Switch 2
+Pro Controller as a plain joystick. SDL built with -DSDL_HIDAPI_LIBUSB=ON has the
+driver, and that one takes the virtual controller as a Switch Pro gamepad. CI
+builds it and runs this when the workflow is started by hand.
 """
 import ctypes as C
 import os
