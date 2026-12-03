@@ -204,16 +204,26 @@ class Raster:
                 raw.extend(min(255, max(0, int(v * 255.0 + 0.5))) for v in row)
             color_type = 6
         else:
-            br, bg, bb = (v / 255.0 for v in hex_rgb(backdrop))
+            # This runs for every pixel of every image at startup, so the two common
+            # cases (untouched pixel, fully covered pixel) skip the blending maths.
+            back = bytes(hex_rgb(backdrop))
+            br, bg, bb = (v / 255.0 for v in back)
             for y in range(self.h):
                 raw.append(0)
                 i = y * w * 4
                 for _x in range(w):
                     a = buf[i + 3]
-                    k = 1.0 - a
-                    raw.append(min(255, max(0, int((buf[i] * a + br * k) * 255.0 + 0.5))))
-                    raw.append(min(255, max(0, int((buf[i + 1] * a + bg * k) * 255.0 + 0.5))))
-                    raw.append(min(255, max(0, int((buf[i + 2] * a + bb * k) * 255.0 + 0.5))))
+                    if a <= 0.0:
+                        raw += back
+                    elif a >= 1.0:
+                        raw.append(int(buf[i] * 255.0 + 0.5))
+                        raw.append(int(buf[i + 1] * 255.0 + 0.5))
+                        raw.append(int(buf[i + 2] * 255.0 + 0.5))
+                    else:
+                        k = 1.0 - a
+                        raw.append(int((buf[i] * a + br * k) * 255.0 + 0.5))
+                        raw.append(int((buf[i + 1] * a + bg * k) * 255.0 + 0.5))
+                        raw.append(int((buf[i + 2] * a + bb * k) * 255.0 + 0.5))
                     i += 4
             color_type = 2
 
@@ -223,7 +233,7 @@ class Raster:
 
         return (b"\x89PNG\r\n\x1a\n"
                 + chunk(b"IHDR", struct.pack(">IIBBBBB", self.w, self.h, 8, color_type, 0, 0, 0))
-                + chunk(b"IDAT", zlib.compress(bytes(raw), 6))
+                + chunk(b"IDAT", zlib.compress(bytes(raw), 1))
                 + chunk(b"IEND", b""))
 
     def stamp(self, other, ox, oy):
