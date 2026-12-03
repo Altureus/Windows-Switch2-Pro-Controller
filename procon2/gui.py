@@ -1526,11 +1526,14 @@ def main():
         # which would hang an unattended run. Print the traceback and exit 1 instead.
         try:
             import tempfile
+            t0 = time.perf_counter()
             root = tk.Tk()
             root.withdraw()
             with tempfile.TemporaryDirectory() as tmp:     # never touch the user's settings
                 app = App(root, make_tray=None, background=False, show=False,
                           settings_file=os.path.join(tmp, "settings.json"))
+                root.update()
+                print(f"window built in {time.perf_counter() - t0:.2f} s")
                 _selftest(root, app)
                 app._destroy()
         except Exception:

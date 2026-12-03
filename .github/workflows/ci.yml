@@ -36,16 +36,21 @@ jobs:
         run: build_exe.bat
 
       - name: Open every page in the built exe
-        timeout-minutes: 3
+        id: exe
+        timeout-minutes: 5
+        run: python tools/check_exe.py
+
+      - name: Explain a broken exe
+        if: failure() && steps.exe.conclusion == 'failure'
         shell: pwsh
         run: |
-          $p = Start-Process -FilePath dist\Switch2ProBridge.exe -ArgumentList "--selftest" `
-                 -RedirectStandardOutput selftest.txt -Wait -PassThru -NoNewWindow
-          Get-Content selftest.txt
-          if ($p.ExitCode -ne 0) { throw "exe selftest failed with exit code $($p.ExitCode)" }
-          if (-not (Select-String -Path selftest.txt -Pattern "gui selftest OK" -Quiet)) {
-            throw "exe selftest did not report OK"
-          }
+          Get-ChildItem dist, build -ErrorAction SilentlyContinue | Format-Table Name, Length, LastWriteTime
+          python -c "import sys; sys.path.insert(0, 'tools'); import check_exe; print('\n'.join(check_exe.describe(check_exe.DEFAULT)))"
+          python -c "import platform; print(platform.platform(), platform.machine())"
+          try { Get-MpComputerStatus | Format-List RealTimeProtectionEnabled, AntivirusEnabled } catch { "Defender status not available" }
+          try { Get-MpThreatDetection | Format-List Resources, ProcessName, InitialDetectionTime } catch { "no Defender detections available" }
+          cmd /v:on /c "dist\Switch2ProBridge.exe --selftest > selftest_cmd.txt 2>&1 & echo cmd exit code: !ERRORLEVEL!"
+          if (Test-Path selftest_cmd.txt) { Get-Content selftest_cmd.txt }
 
       - name: Build the installer
         shell: pwsh

@@ -140,6 +140,7 @@ layout, the wake sequence, the haptic format, and a file-by-file breakdown.
 python -m unittest discover -s tests     # unit tests (the window tests need tkinter + a desktop)
 python procon2\gui.py --selftest         # builds every page in both themes, then exits
 build_exe.bat                            # dist\Switch2ProBridge.exe (PyInstaller)
+python tools\check_exe.py                # runs the built exe's own self-test
 iscc installer\Switch2ProBridge.iss      # dist\Switch2ProBridge-Setup-x.y.z.exe (Inno Setup 6)
 ```
 
