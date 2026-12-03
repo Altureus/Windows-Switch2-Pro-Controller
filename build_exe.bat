@@ -6,7 +6,8 @@ REM bridge. Output: dist\Switch2ProBridge.exe
 REM Requires Python 3 + this repo. Installs the build tooling if missing.
 REM
 REM To make the installer afterwards (needs Inno Setup 6):
-REM   iscc installer\Switch2ProBridge.iss     ->  dist\Switch2ProBridge-Setup-x.y.z.exe
+REM   iscc installer\Switch2ProBridge.iss
+REM which writes dist\Switch2ProBridge-Setup-x.y.z.exe
 REM ===========================================================================
 cd /d "%~dp0"
 echo Installing build tooling (pyinstaller, bleak)...
@@ -36,7 +37,8 @@ python -m PyInstaller --onefile --windowed --noconfirm --clean ^
   procon2\gui.py
 if errorlevel 1 exit /b 1
 echo.
-echo Done.  ->  dist\Switch2ProBridge.exe
+REM Keep greater-than signs out of echo lines: cmd redirects the text INTO that file.
+echo Done. The exe is at dist\Switch2ProBridge.exe
 echo Ship it with the "drivers" folder next to it so the app can offer the
 echo ViGEmBus install, or build the installer (see the top of this file).
 if /i not "%CI%"=="true" pause

@@ -1,6 +1,7 @@
 """The build helpers: the exe's version resource must follow procon2/version.py."""
 import ast
 import os
+import re
 import subprocess
 import sys
 import tempfile
@@ -40,6 +41,25 @@ class VersionInfoTests(unittest.TestCase):
         missing = [m for m in modules if f"--hidden-import {m} " not in script
                    and f"--hidden-import {m}\n" not in script]
         self.assertEqual(missing, [])
+
+
+class BatchFileTests(unittest.TestCase):
+    def test_echo_lines_do_not_redirect(self):
+        """`echo Done -> dist\\app.exe` writes "Done -" over the exe: escape as ^> or reword."""
+        bad = []
+        for name in sorted(os.listdir(ROOT)):
+            if not name.lower().endswith(".bat"):
+                continue
+            with open(os.path.join(ROOT, name), encoding="utf-8") as f:
+                for number, line in enumerate(f, 1):
+                    text = line.strip()
+                    if not text.lower().startswith(("echo ", "rem ")):
+                        continue
+                    unescaped = re.sub(r"\^.", "", text)          # drop ^> ^< ^| ^&
+                    unescaped = re.sub(r'"[^"]*"', "", unescaped)   # and quoted text
+                    if re.search(r"[<>|&]", unescaped):
+                        bad.append(f"{name}:{number}: {text}")
+        self.assertEqual(bad, [])
 
 
 class CheckExeTests(unittest.TestCase):
