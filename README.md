@@ -57,6 +57,17 @@ Switch 2 Pro (asleep)  ->  WinUSB bulk wake        (winusb.py)
 The bridge keeps Dolphin pointed at whatever XInput slot it lands on, auto-wakes the
 controller on every (re)attach, and survives unplugs.
 
+## Control panel and tray
+
+**`Switch 2 Pro.bat`** (or the prebuilt exe) opens a small control panel: Start/Stop,
+USB/Bluetooth/Auto, autostart, and a live log. Closing the window with **X** hides it to the
+**system tray** and the bridge keeps running. Click the tray icon to bring the window back;
+right-click it and choose **Exit** to quit (which also stops the bridge). The first time you
+close it, a notification reminds you it's still running.
+
+The log marks every **Bluetooth connect and disconnect** with a timestamp, and the status line
+and tray tooltip show whether the controller is currently connected.
+
 ## Autostart (optional)
 
 Don't want to open `Start (Auto-detect).bat` every time? Double-click **`Install Autostart.bat`** —
