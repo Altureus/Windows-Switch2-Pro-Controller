@@ -123,13 +123,68 @@ def command(code, sub, data=b""):
     return bytes([code, 0x91, 0x00, sub, 0x00, len(data), 0x00, 0x00]) + data
 
 
+def trace(device):
+    """Note every control request and every write Windows makes to the device."""
+    seen = []
+    standard, out = device.standard, device.out
+
+    def traced_standard(setup, data):
+        reply = standard(setup, data)
+        kind, request, value, index, length = struct.unpack("<BBHHH", setup)
+        line = (f"control {kind:02x} {request:02x} value {value:04x} index {index:04x} "
+                f"length {length:<5} -> " + ("STALL" if reply is None else f"{len(reply)} bytes"))
+        if not seen or seen[-1][0] != line:
+            seen.append([line, 0])
+        seen[-1][1] += 1
+        return reply
+
+    def traced_out(endpoint, data):
+        if endpoint == ns2pro.EP_COMMAND:
+            seen.append([f"command  {bytes(data).hex()}", 1])
+        return out(endpoint, data)
+
+    device.standard, device.out = traced_standard, traced_out
+    return seen
+
+
+def experiments(client, pad):
+    """What the driver does when the program dies without unplugging. Only printed."""
+    def show(title):
+        code, output = native._run(client, "port")
+        print(f"--- {title}: usbip port (exit {code})\n{output or '(nothing)'}", flush=True)
+
+    import hid
+    print("\nExperiments (informative):")
+    show("while plugged in")
+    code, output = native._run(client, "list", "-r", "127.0.0.1")
+    print(f"--- usbip list -r 127.0.0.1 while in use (exit {code})\n{output}", flush=True)
+    pad._server.close()                              # die without detaching
+    time.sleep(3)
+    show("3 s after the server vanished")
+    print(f"    HID device still listed: {bool(hid.find_device(virtual=True))}")
+    import usbip
+    server = usbip.Server(pad.pad, port=usbip.PORT).start()
+    came_back = wait_for(lambda: server.attached, 20)
+    print(f"    the driver reattached by itself within 20 s: {bool(came_back)}")
+    show("after the server came back")
+    if not came_back:
+        port, output = native.attach(client, pad.pad.busid)
+        print(f"    attaching again by hand: port {port} ({output.splitlines()[-1] if output else ''})")
+        pad.port = port if port is not None else pad.port
+    else:
+        port, output = native.attach(client, pad.pad.busid)
+        print(f"    a second attach while attached says: {output!r} (port {port})")
+    pad._server = server
+    show("at the end")
+
+
 # ---- the checks ----------------------------------------------------------------
 def check_hid(pad):
     import hid
-    device = wait_for(hid.find_device, 30)
+    device = wait_for(lambda: hid.find_device(virtual=True), 30)
     if not check("Windows shows a HID device 057E:2069", bool(device),
                  "none appeared within 30 s" if not device else
-                 f"'{device['product']}', input {device['in_len']} bytes, "
+                 f"'{device['product']}', serial '{device['serial']}', input {device['in_len']} bytes, "
                  f"output {device['out_len']} bytes, usage {device['usage_page']:#06x}/"
                  f"{device['usage']:#04x}"):
         return
@@ -216,7 +271,7 @@ def check_vendor(pad):
 
         ok, _n = vendor.write(0x02, command(0x03, 0x0A, bytes([0x05, 0, 0, 0])))
         vendor.read(0x82)
-        device = hid.find_device()
+        device = hid.find_device(virtual=True)
         handle = hid.open_for_read(device["path"]) if device else None
         switched = None
         if handle:
@@ -242,6 +297,10 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("--keep", type=float, default=0, metavar="SECONDS",
                     help="leave the controller plugged in this long at the end")
+    ap.add_argument("--trace", action="store_true",
+                    help="print every request Windows made to the controller")
+    ap.add_argument("--experiments", action="store_true",
+                    help="also show what the driver does if the program dies")
     args = ap.parse_args()
     if os.name != "nt":
         print("This check needs Windows with the usbip-win2 driver.")
@@ -252,6 +311,7 @@ def main():
                  client or f"get it from {native.DRIVER_PAGE}"):
         return 1
     pad = native.NativePad(client)
+    seen = trace(pad.pad) if args.trace else []
     try:
         pad.open()
     except native.NativeError as e:
@@ -265,12 +325,18 @@ def main():
         print(powershell(
             "Get-PnpDevice -PresentOnly | Where-Object { $_.InstanceId -match 'VID_057E' } | "
             "Format-Table -AutoSize Status, Class, FriendlyName, InstanceId | Out-String -Width 200"))
+        if seen:
+            print("What Windows asked the controller:")
+            for line, times in seen:
+                print(f"  {line}" + (f"  (x{times})" if times > 1 else ""))
+        if args.experiments:
+            experiments(client, pad)
         if args.keep > 0:
             print(f"Leaving it plugged in for {args.keep:.0f} s...", flush=True)
             time.sleep(args.keep)
     finally:
         pad.close()
-    gone = wait_for(lambda: not __import__("hid").find_device(), 15)
+    gone = wait_for(lambda: not __import__("hid").find_device(virtual=True), 15)
     check("closing unplugs it", bool(gone))
 
     print(f"\n{'ALL CHECKS PASSED' if not FAILED else str(len(FAILED)) + ' CHECK(S) FAILED'}")

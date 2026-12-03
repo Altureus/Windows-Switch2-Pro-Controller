@@ -131,4 +131,4 @@ jobs:
           exit 0
 
       - name: Plug the virtual controller in and check Windows sees it
-        run: python tools/check_native.py
+        run: python tools/check_native.py --trace --experiments

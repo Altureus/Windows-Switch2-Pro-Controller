@@ -68,12 +68,19 @@ def _run(client, *args, timeout=30):
 
 
 def attach(client, busid="1-1", host="127.0.0.1"):
-    """Ask the driver to plug the device in. -> (its port number or None, output)."""
-    code, output = _run(client, "attach", "-r", host, "-b", busid)
+    """Ask the driver to plug the device in. -> (its port number or None, output).
+    One try only: left to itself the driver keeps retrying for two hours."""
+    code, output = _run(client, "attach", "-r", host, "-b", busid, "--once")
     found = _RE_PORT.search(output)
     if code == 0 and found:
         return int(found.group(1)), output
     return None, output
+
+
+def forget(client, busid="1-1", host="127.0.0.1"):
+    """Stop the driver trying to get the device back. It retries by itself after a
+    lost connection (a crash of this program, say), and unplugging does not stop that."""
+    _run(client, "attach", "-r", host, "-b", busid, "--stop", timeout=15)
 
 
 def detach(client, port):
@@ -98,6 +105,7 @@ class NativePad:
             raise NativeError("driver_missing",
                               f"Native mode needs the {DRIVER_NAME} driver, which is not "
                               f"installed. Get it from {DRIVER_PAGE}")
+        forget(client, self.pad.busid)               # leftovers of a run that crashed
         server = usbip.Server(self.pad, port=self._tcp_port)
         try:
             server.start()
@@ -129,6 +137,7 @@ class NativePad:
     def close(self):
         if self.port is not None and self._client:
             detach(self._client, self.port)
+            forget(self._client, self.pad.busid)
             self.port = None
         if self._server:
             self._server.close()
