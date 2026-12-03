@@ -110,12 +110,45 @@ class WindowTests(GuiTestBase):
         self.assertEqual(set(app.w.pages), {key for key, _l, _i in gui.PAGES})
         self.assertTrue(app.status.connected)
 
+    def test_only_the_first_page_is_built_at_launch(self):
+        app = self.make_app()
+        self.assertEqual(set(app.w.pages), {"home"})
+        self.assertIsNone(app._warm_job)               # tests run without background work
+        app._warm_next()                               # one page per idle tick...
+        self.assertEqual(set(app.w.pages), {"home", "mapping"})
+        while app._warm_job is not None:
+            app.root.after_cancel(app._warm_job)
+            app._warm_next()
+        self.assertEqual(list(app.w.pages), [key for key, _l, _i in gui.PAGES])
+        self.assertEqual(app.page.get(), "home")       # ...without changing the page in view
+        self.assertEqual(app.w.pages["home"].winfo_manager(), "grid")
+        self.assertEqual(app.w.pages["mapping"].winfo_manager(), "")
+
+    def test_a_page_opened_later_shows_what_happened_before(self):
+        app = self.make_app()
+        app._log("logged before the Log page existed")
+        app.set_mapping(remap.POSITIONS_MAPPING)
+        app.deadzone_var.set(20)
+        app._on_deadzone_done()
+        app.show_page("log")
+        self.assertIn("logged before the Log page existed", app.w.log.get("1.0", "end"))
+        app.show_page("mapping")
+        self.assertEqual(app.w.combos["A"].get(), remap.TARGETS["B"][0])
+        self.assertEqual(app.w.deadzone_value.cget("text"), "20%")
+
+    def test_unknown_page_falls_back_to_home(self):
+        app = self.make_app()
+        app.show_page("nope")
+        self.assertEqual(app.page.get(), "home")
+
     def test_theme_switch_keeps_the_log_and_saves_the_choice(self):
         app = self.make_app()
+        app.show_page("log")
         app.set_theme("dark")
         app._log("remember me")
         app.set_theme("light")
         self.assertEqual(app.theme.mode, "light")
+        self.assertEqual(app.page.get(), "log")        # still on the page you were on
         self.assertIn("remember me", app.w.log.get("1.0", "end"))
         self.assertEqual(self.saved()["theme"], "light")
 
@@ -377,6 +410,7 @@ class BridgeTests(GuiTestBase):
 class MappingTests(GuiTestBase):
     def test_preset_updates_the_grid_and_the_file(self):
         app = self.make_app()
+        app.show_page("mapping")
         app.layout_var.set("positions")
         app._on_layout()
         self.assertEqual(app.w.combos["A"].get(), remap.TARGETS["B"][0])
@@ -386,6 +420,7 @@ class MappingTests(GuiTestBase):
     def test_editing_one_button_becomes_custom_and_asks_for_a_restart(self):
         app = self.make_app()
         app.proc = FakeProc()
+        app.show_page("mapping")
         app.w.combos["C"].set(remap.TARGETS["GUIDE"][0])
         app._on_map("C")
         self.assertEqual(self.saved()["mapping"]["C"], "GUIDE")
@@ -428,6 +463,7 @@ class MappingTests(GuiTestBase):
 class LogAndUpdateTests(GuiTestBase):
     def test_copy_save_clear(self):
         app = self.make_app()
+        app.show_page("log")
         app._log("hello log")
         app.copy_log()
         self.assertIn("hello log", app.root.clipboard_get())
@@ -440,6 +476,7 @@ class LogAndUpdateTests(GuiTestBase):
 
     def test_log_is_capped(self):
         app = self.make_app()
+        app.show_page("log")
         with mock.patch.object(gui, "LOG_LIMIT", 50):
             for i in range(120):
                 app._log(f"line {i}")
@@ -454,6 +491,7 @@ class LogAndUpdateTests(GuiTestBase):
             app.check_updates(manual=True)
             app.pump()
         self.assertIn(("update", "v9.0.0"), app._banner_key)
+        app.show_page("settings")
         self.assertIn("9.0.0", app.w.update_text.cget("text"))
 
     def test_update_check_failure_is_quiet_unless_asked(self):

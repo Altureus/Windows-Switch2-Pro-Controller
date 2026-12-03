@@ -51,6 +51,8 @@ from widgets import UI, ScrollPage, TesterView  # noqa: E402
 LAUNCH = os.path.join(HERE, "launch.py")
 _CREATE_NO_WINDOW = 0x08000000
 LOG_LIMIT = 4000                      # lines kept in the log
+WARM_DELAY_MS = 350                   # after the window appears, start building the
+WARM_STEP_MS = 40                     # pages not opened yet, one per idle tick
 
 PAGES = (("home", "Home", "home"), ("mapping", "Mapping", "gamepad"),
          ("tester", "Tester", "pulse"), ("log", "Log", "list"),
@@ -252,6 +254,10 @@ class App:
         self.tray = None
         self._tester_job = None
         self._poll_job = None
+        self._warm_job = None
+        self._exit_job = None
+        self._builders = {}
+        self.build_times = {}             # seconds: "theme", "window", then each page
         self.w = types.SimpleNamespace()
 
         root.title(WINDOW_TITLE)
@@ -325,8 +331,11 @@ class App:
     def _build(self):
         """(Re)build every widget for the current theme. State lives on self, not in widgets."""
         root = self.root
+        self._cancel_warm()
+        started = time.perf_counter()
         mode = theming.resolve_mode(self.settings["theme"])
         self.theme = theming.get_theme(root, mode, self.scale)
+        self.build_times = {"theme": time.perf_counter() - started}
         self.ui = UI(self.theme)
         if self.shell is not None:
             self.shell.destroy()
@@ -352,18 +361,52 @@ class App:
         stack.columnconfigure(0, weight=1)
         stack.rowconfigure(0, weight=1)
 
-        for key, builder in (("home", self._build_home), ("mapping", self._build_mapping),
-                             ("tester", self._build_tester), ("log", self._build_log),
-                             ("settings", self._build_settings), ("about", self._build_about)):
-            page = builder(stack)
-            page.grid(row=0, column=0, sticky="nsew")
-            page.grid_remove()             # only the current page is mapped
-            self.w.pages[key] = page
+        # Only the page in view is built now, so the window appears quickly. The others
+        # are built the first time they are opened, or in the background once idle.
+        self.w.stack = stack
+        self._builders = {"home": self._build_home, "mapping": self._build_mapping,
+                          "tester": self._build_tester, "log": self._build_log,
+                          "settings": self._build_settings, "about": self._build_about}
         self.show_page(self.page.get())
-        self._refill_log()
-        self._refresh()
         root.update_idletasks()
         _set_titlebar(root, self.theme.mode == "dark")
+        self.build_times["window"] = time.perf_counter() - started
+        if self.background:
+            self._warm_job = root.after(WARM_DELAY_MS, self._warm_next)
+
+    def _ensure_page(self, key):
+        """Build a page if it does not exist yet. True if it was built just now."""
+        if key in self.w.pages:
+            return False
+        started = time.perf_counter()
+        page = self._builders[key](self.w.stack)
+        page.grid(row=0, column=0, sticky="nsew")
+        page.grid_remove()                 # only the current page is mapped
+        self.w.pages[key] = page
+        if key == "log":
+            self._refill_log()
+        self._refresh()                    # fill the new widgets with the current state
+        self.build_times[key] = time.perf_counter() - started
+        return True
+
+    def _warm_next(self):
+        """Build one not-yet-opened page per idle tick, so the first click is instant."""
+        self._warm_job = None
+        if self._closing:
+            return
+        for key, _label, _icon in PAGES:
+            if key not in self.w.pages:
+                self._ensure_page(key)
+                self._warm_job = self.root.after(WARM_STEP_MS, self._warm_next)
+                return
+
+    def _cancel_warm(self):
+        if self._warm_job is not None:
+            try:
+                self.root.after_cancel(self._warm_job)
+            except Exception:
+                pass
+            self._warm_job = None
 
     def _size_window(self):
         root, px = self.root, self.theme.px
@@ -706,9 +749,10 @@ class App:
     # Keeping the widgets in sync with the state
     # =====================================================================
     def show_page(self, key):
-        if key not in self.w.pages:
+        if key not in self._builders:
             key = "home"
         self.page.set(key)
+        self._ensure_page(key)
         for name, page in self.w.pages.items():
             if name == key:
                 page.grid()
@@ -1418,13 +1462,13 @@ class App:
     def shutdown_timers(self):
         """Cancel our repeating timers (before the window is destroyed)."""
         self._closing = True
-        for job in (self._poll_job, self._tester_job):
+        for job in (self._poll_job, self._tester_job, self._warm_job, self._exit_job):
             if job is not None:
                 try:
                     self.root.after_cancel(job)
                 except Exception:
                     pass
-        self._poll_job = self._tester_job = None
+        self._poll_job = self._tester_job = self._warm_job = self._exit_job = None
 
     def on_close(self):
         """Window X: hide to the tray (bridge keeps running), or quit if that's off."""
@@ -1467,7 +1511,7 @@ class App:
                 self.tray.stop()
             except Exception:
                 pass
-        self.root.after(200, self._destroy)
+        self._exit_job = self.root.after(200, self._destroy)
 
     def _destroy(self):
         self.shutdown_timers()
@@ -1533,7 +1577,17 @@ def main():
                 app = App(root, make_tray=None, background=False, show=False,
                           settings_file=os.path.join(tmp, "settings.json"))
                 root.update()
-                print(f"window built in {time.perf_counter() - t0:.2f} s")
+                first = dict(app.build_times)
+                print(f"window built in {time.perf_counter() - t0:.2f} s "
+                      f"(theme {first.get('theme', 0):.2f} s, "
+                      f"first page {first.get('home', 0):.2f} s)")
+                opened = []
+                for key, _label, _icon in PAGES[1:]:        # first visit: build + lay out
+                    t1 = time.perf_counter()
+                    app.show_page(key)
+                    root.update()
+                    opened.append(f"{key} {time.perf_counter() - t1:.2f} s")
+                print("first open: " + ", ".join(opened))
                 _selftest(root, app)
                 app._destroy()
         except Exception:
