@@ -126,3 +126,35 @@ jobs:
 
       - name: Plug the virtual controller in and check Windows sees it
         run: python tools/check_native.py --trace
+
+      - name: Ask SDL 3 what it makes of the virtual controller
+        # SDL 3 is what Steam and many emulators read controllers with. A look,
+        # not a gate: the step prints what SDL reports and always passes.
+        if: ${{ !cancelled() }}
+        continue-on-error: true
+        timeout-minutes: 5
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          New-Item -ItemType Directory -Force sdl-dl, sdl | Out-Null
+          $release = gh api "repos/libsdl-org/SDL/releases?per_page=40" | ConvertFrom-Json |
+            Where-Object { $_.tag_name -like 'release-3.*' -and -not $_.prerelease } | Select-Object -First 1
+          $asset = $release.assets | Where-Object { $_.name -like 'SDL3-*-win32-x64.zip' } | Select-Object -First 1
+          if (-not $asset) { "no SDL 3 release found"; exit 0 }
+          "SDL: $($release.tag_name), $($asset.name)"
+          Invoke-WebRequest $asset.browser_download_url -OutFile sdl-dl\sdl3.zip
+          Expand-Archive sdl-dl\sdl3.zip sdl -Force
+          $sdl = Get-ChildItem sdl -Recurse -Filter SDL3.dll | Select-Object -First 1
+          if (-not $sdl) { "no SDL3.dll in the release"; exit 0 }
+          $usb = (gh api repos/libusb/libusb/releases/latest | ConvertFrom-Json).assets |
+            Where-Object { $_.name -like 'libusb-*.7z' } | Select-Object -First 1
+          if ($usb) {
+            Invoke-WebRequest $usb.browser_download_url -OutFile sdl-dl\libusb.7z
+            7z x sdl-dl\libusb.7z -osdl-dl\libusb -y | Out-Null
+            $dll = Get-ChildItem sdl-dl\libusb -Recurse -Filter libusb-1.0.dll |
+              Where-Object { $_.FullName -match 'MS64\\dll' } | Sort-Object FullName -Descending | Select-Object -First 1
+            if ($dll) { Copy-Item $dll.FullName $sdl.DirectoryName; "libusb: $($usb.name), $($dll.FullName)" }
+          }
+          python tools/check_sdl.py $sdl.FullName
+          exit 0
