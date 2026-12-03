@@ -168,6 +168,8 @@ commands go through (`tools/check_native.py`, which CI runs on every push). It h
 been tried with a real controller, with Steam or in a game**, which is why it is marked beta
 and Xbox mode stays the default.
 
+![Home page in native mode](docs/screenshots/home-native-dark.png)
+
 From the command line: `python procon2\launch.py --output native` (or `--output xbox`).
 
 If Steam is running it may take the controller's Bluetooth connection for itself (see

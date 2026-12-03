@@ -456,7 +456,7 @@ class App:
     def _size_window(self):
         root, px = self.root, self.theme.px
         sw, sh = root.winfo_screenwidth(), root.winfo_screenheight()
-        w, h = min(px(1010), sw - px(60)), min(px(720), sh - px(110))
+        w, h = min(px(1010), sw - px(60)), min(px(770), sh - px(110))
         root.minsize(min(px(880), w), min(px(560), h))
         if not _restore_geometry(root):
             root.geometry(f"{w}x{h}+{max(0, (sw - w) // 2)}+{max(0, (sh - h) // 3)}")
