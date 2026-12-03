@@ -1,0 +1,184 @@
+"""The bridges must translate buttons exactly as before by default, and honour a
+custom mapping. The Windows-only layers (HID, WinUSB, ViGEm, bleak) are stubbed."""
+import sys
+import types
+import unittest
+from unittest import mock
+
+import _support  # noqa: F401
+import remap
+from test_remap import LEGACY_BUTTONS
+
+
+class FakePad:
+    def __init__(self):
+        self.reset()
+        self.rumble = (0, 0)
+
+    def reset(self):
+        self.buttons, self.lt, self.rt = 0, 0.0, 0.0
+        self.left = self.right = (0.0, 0.0)
+
+    def set_button(self, mask, pressed=True):
+        if pressed:
+            self.buttons |= mask
+
+    def set_trigger_left(self, v):
+        self.lt = v
+
+    def set_trigger_right(self, v):
+        self.rt = v
+
+    def set_stick_left(self, x, y):
+        self.left = (x, y)
+
+    def set_stick_right(self, x, y):
+        self.right = (x, y)
+
+    def update(self):
+        self.updated = True
+
+
+def _stub(name, **attrs):
+    mod = types.ModuleType(name)
+    for k, v in attrs.items():
+        setattr(mod, k, v)
+    return mod
+
+
+class BridgeProfileTests(unittest.TestCase):
+    def setUp(self):
+        stubs = {
+            "hid": _stub("hid"), "winusb": _stub("winusb"),
+            "vigem": _stub("vigem", X360Pad=FakePad),
+            "bleak": _stub("bleak", BleakClient=object, BleakScanner=object),
+        }
+        patcher = mock.patch.dict(sys.modules, stubs)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        for name in ("bridge", "ble_bridge", "ble_connect", "mapping"):
+            sys.modules.pop(name, None)
+            self.addCleanup(sys.modules.pop, name, None)
+        import bridge
+        import mapping
+        self.bridge, self.mapping = bridge, mapping
+
+    def state(self, *buttons):
+        st = self.mapping.ParsedState()
+        st.buttons = set(buttons)
+        return st
+
+    def test_default_feed_matches_the_original_table(self):
+        for name in remap.SWITCH_BUTTONS:
+            pad = FakePad()
+            self.bridge.feed(pad, self.state(name))
+            self.assertEqual(pad.buttons, LEGACY_BUTTONS.get(name, 0), name)
+            self.assertEqual(pad.lt, 1.0 if name == "ZL" else 0.0, name)
+            self.assertEqual(pad.rt, 1.0 if name == "ZR" else 0.0, name)
+
+    def test_sticks_pass_through(self):
+        pad = FakePad()
+        st = self.state()
+        st.lx, st.ly, st.rx, st.ry = 0.5, -0.25, -1.0, 1.0
+        self.bridge.feed(pad, st)
+        self.assertEqual((pad.left, pad.right), ((0.5, -0.25), (-1.0, 1.0)))
+
+    def test_custom_mapping(self):
+        self.bridge.apply_profile(button_map=dict(remap.POSITIONS_MAPPING, GL="LT", ZL="LB", C="GUIDE"))
+        pad = FakePad()
+        self.bridge.feed(pad, self.state("A", "GL", "ZL", "C"))
+        self.assertEqual(pad.buttons, 0x2000 | 0x0100 | 0x0400)   # Xbox B + LB + Guide
+        self.assertEqual((pad.lt, pad.rt), (1.0, 0.0))
+
+    def test_deadzone_and_rumble_are_applied(self):
+        self.bridge.apply_profile(deadzone=0.2, rumble=False)
+        self.assertEqual(self.mapping.DEADZONE, 0.2)
+        self.assertEqual(self.mapping._norm(2100, (1000, 3000)), 0.0)     # inside 20 %
+        self.assertNotEqual(self.mapping._norm(2600, (1000, 3000)), 0.0)  # outside it
+        self.assertFalse(self.bridge.RUMBLE)
+        self.bridge.apply_profile(deadzone=9)
+        self.assertEqual(self.mapping.DEADZONE, remap.MAX_DEADZONE)
+
+    def test_none_leaves_the_profile_alone(self):
+        before = dict(self.bridge.BUTTON_TO_XUSB)
+        self.bridge.apply_profile()
+        self.assertEqual(self.bridge.BUTTON_TO_XUSB, before)
+        self.assertTrue(self.bridge.RUMBLE)
+
+    def test_launcher_applies_the_saved_profile(self):
+        import io
+        import json
+        import os
+        import tempfile
+        from contextlib import redirect_stdout
+        sys.modules.pop("launch", None)
+        self.addCleanup(sys.modules.pop, "launch", None)
+        import launch
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = os.path.join(tmp, "settings.json")
+            with open(cfg, "w", encoding="utf-8") as f:
+                json.dump({"mapping": remap.POSITIONS_MAPPING, "deadzone": 0.12, "rumble": False}, f)
+            out = io.StringIO()
+            with redirect_stdout(out):
+                launch._apply_profile(cfg)
+        self.assertEqual(self.bridge.BUTTON_TO_XUSB["A"], 0x2000)
+        self.assertAlmostEqual(self.mapping.DEADZONE, 0.12)
+        self.assertFalse(self.bridge.RUMBLE)
+        self.assertIn("button layout: positions", out.getvalue())
+        self.assertIn("dead zone 12%", out.getvalue())
+        self.assertIn("rumble off", out.getvalue())
+
+    def test_launcher_is_quiet_with_default_settings(self):
+        import io
+        import os
+        import tempfile
+        from contextlib import redirect_stdout
+        sys.modules.pop("launch", None)
+        self.addCleanup(sys.modules.pop, "launch", None)
+        import launch
+        with tempfile.TemporaryDirectory() as tmp:
+            out = io.StringIO()
+            with redirect_stdout(out):
+                launch._apply_profile(os.path.join(tmp, "missing.json"))
+        self.assertEqual(out.getvalue(), "")
+        self.assertEqual(self.bridge.BUTTON_TO_XUSB, LEGACY_BUTTONS)
+
+    # ---- Bluetooth feeder ----------------------------------------------------
+    def ble_report(self, blec, *buttons, sticks=(2048, 2048, 2048, 2048)):
+        bits = 0
+        for name in buttons:
+            bits |= blec.SWITCH_BUTTONS[name]
+        lx, ly, rx, ry = sticks
+        data = bytearray(16)
+        data[4:8] = bits.to_bytes(4, "little")
+        data[10:13] = (lx | (ly << 12)).to_bytes(3, "little")
+        data[13:16] = (rx | (ry << 12)).to_bytes(3, "little")
+        return bytes(data)
+
+    def test_bluetooth_default_matches_the_original_table(self):
+        import ble_bridge
+        import ble_connect as blec
+        for name in blec.SWITCH_BUTTONS:
+            pad, counter = FakePad(), {"n": 0}
+            ble_bridge.make_feeder(pad, counter)(None, self.ble_report(blec, name))
+            self.assertEqual(pad.buttons, LEGACY_BUTTONS.get(name, 0), name)
+            self.assertEqual(pad.lt, 1.0 if name == "ZL" else 0.0, name)
+            self.assertEqual(pad.rt, 1.0 if name == "ZR" else 0.0, name)
+            self.assertEqual(counter["n"], 1)
+
+    def test_bluetooth_custom_mapping(self):
+        import ble_bridge
+        import ble_connect as blec
+        self.bridge.apply_profile(button_map=dict(remap.DEFAULT_MAPPING, GL="LT", GR="RT", ZL="A",
+                                                  ZR="NONE"))
+        pad = FakePad()
+        feeder = ble_bridge.make_feeder(pad, {"n": 0})
+        feeder(None, self.ble_report(blec, "GL", "ZL", "ZR"))
+        self.assertEqual(pad.buttons, 0x1000)
+        self.assertEqual((pad.lt, pad.rt), (1.0, 0.0))
+        feeder(None, self.ble_report(blec, "GR"))
+        self.assertEqual((pad.buttons, pad.lt, pad.rt), (0, 0.0, 1.0))
+
+
+if __name__ == "__main__":
+    unittest.main()

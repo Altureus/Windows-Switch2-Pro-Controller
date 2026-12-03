@@ -12,6 +12,8 @@ either browser-based (and drop when the tab loses focus) or flaky Bluetooth. As 
 as I can tell this is the only **native, USB-wired, self-waking** tool that presents
 it as a real driver-level Xbox pad.
 
+![The control panel: Home page, dark theme](docs/screenshots/home-dark.png)
+
 ## What it does
 
 - **Wakes** the controller over its WinUSB vendor interface.
@@ -38,9 +40,10 @@ Switch 2 Pro (asleep)  ->  WinUSB bulk wake        (winusb.py)
 
 ## Quick start
 
-> **Don't want to install Python?** Grab the prebuilt **`Switch2ProBridge.exe`** from the
-> [latest release](../../releases/latest): run the bundled ViGEmBus installer once, then run
-> the exe — that's it. The Python steps below are only for running from source.
+> **Don't want to install Python?** Grab **`Switch2ProBridge-Setup`** (installer) or the
+> portable **`Switch2ProBridge.exe`** from the [latest release](../../releases/latest) and run
+> it. The app tells you if the ViGEmBus driver is missing and installs it with one click.
+> The Python steps below are only for running from source.
 
 1. **Install Python 3** — <https://www.python.org/downloads/>. In the installer, tick
    **"Add python.exe to PATH"**. (No `pip install` needed — this app has *zero* Python dependencies.)
@@ -48,37 +51,64 @@ Switch 2 Pro (asleep)  ->  WinUSB bulk wake        (winusb.py)
    **`drivers/ViGEmBus_1.22.0_x64_x86_arm64.exe`** (one click, needs admin); it's the
    kernel-mode piece. Newer versions: <https://github.com/nefarius/ViGEmBus/releases/latest>.
 3. **Get this repo** — download the [latest release](../../releases/latest) zip (or `git clone`) and unzip it.
-4. Run **`Start (Auto-detect).bat`** — it uses **USB** if the controller is plugged in,
-   otherwise **Bluetooth**, and switches live when you plug or unplug. (Power users can force
-   one with `python procon2\launch.py --usb` or `--bluetooth`.) Keep the window open. In Dolphin,
-   set a controller port to **Standard Controller → Configure**, pick the **`XInput/N/Gamepad`**
-   it prints, and bind your controls.
+4. Run **`Switch 2 Pro.bat`** to open the control panel and press **Start**. It uses **USB**
+   if the controller is plugged in, otherwise **Bluetooth**, and switches live when you plug
+   or unplug. In Dolphin, set a controller port to **Standard Controller → Configure**, pick
+   the **`XInput/N/Gamepad`** shown on the Home page, and bind your controls.
+
+   Prefer a plain console? **`Start (Auto-detect).bat`** runs the same bridge without the
+   window (power users: `python procon2\launch.py --usb` or `--bluetooth`).
 
 The bridge keeps Dolphin pointed at whatever XInput slot it lands on, auto-wakes the
 controller on every (re)attach, and survives unplugs.
 
-## Control panel and tray
+## The control panel
 
-**`Switch 2 Pro.bat`** (or the prebuilt exe) opens a small control panel: Start/Stop,
-USB/Bluetooth/Auto, autostart, and a live log. Closing the window with **X** hides it to the
-**system tray** and the bridge keeps running. Click the tray icon to bring the window back;
-right-click it and choose **Exit** to quit (which also stops the bridge). The first time you
-close it, a notification reminds you it's still running.
+**`Switch 2 Pro.bat`** (or the installed app) opens the control panel. It follows your
+Windows light/dark setting, scales with your display, and remembers its size and position.
 
-The log marks every **Bluetooth connect and disconnect** with a timestamp, and the status line
-and tray tooltip show whether the controller is currently connected.
+| Page | What it is for |
+|---|---|
+| **Home** | Start/Stop, live status (connected over USB or Bluetooth, XInput slot, report rate, driver), USB / Bluetooth / Automatic, and a one-click copy of the Dolphin device name. |
+| **Mapping** | Choose which Xbox control every button drives, including the rear **GL/GR** paddles, **C** and **Capture**. Presets for *match labels* (A sends A) and *match positions* (bottom button sends A). Stick **dead zone** and a **rumble** on/off switch. |
+| **Tester** | A live picture of the virtual pad: every button, both triggers and both sticks, so you can check a mapping without opening a game. |
+| **Log** | Everything the bridge reports, with timestamps. Every **connect and disconnect** is marked. Copy, save to a file, or clear. |
+| **Settings** | Theme, start with Windows, start minimized, start the bridge on launch, close to tray, notifications, update check. |
+| **About** | Version, update check, licences, links to the project and issue tracker. |
+
+![Mapping page, light theme](docs/screenshots/mapping-light.png)
+![Tester page](docs/screenshots/tester-dark.png)
+
+**Tray.** Closing the window with **X** hides it to the **system tray** and the bridge keeps
+running. Click the tray icon to bring the window back; right-click it for **Start/Stop** and
+**Exit** (which also stops the bridge). The first time you close it, a notification reminds
+you it's still running, and you can get a notification whenever the controller connects or
+drops while the window is hidden. Opening the app a second time just brings the running
+window forward.
+
+**Settings and profiles** are saved to `%APPDATA%\Switch2ProBridge\settings.json`. Changes
+to the mapping, dead zone or rumble apply the next time the bridge starts; the app offers a
+one-click **Restart** when the bridge is already running. The console bridge
+(`launch.py`) reads the same file, so your mapping applies there too (`--no-profile` ignores
+it, `--config FILE` uses another one).
+
+**Driver check.** If the ViGEmBus driver is missing the app says so up front and offers to
+run the bundled installer, instead of failing when you press Start.
 
 ## Autostart (optional)
 
-Don't want to open `Start (Auto-detect).bat` every time? Double-click **`Install Autostart.bat`** —
-the bridge then launches **silently at every login** (no window), so the controller just
-works. Per-user, no admin.
+Turn on **Settings → Start with Windows** in the control panel: the app then starts in the
+tray at every login and starts the bridge, so the controller just works. Per-user, no admin.
+
+Prefer no tray icon at all? Double-click **`Install Autostart.bat`** — the bare bridge then
+launches **silently at every login** (no window).
 
 - **`Stop Bridge.bat`** — stop the hidden bridge now.
 - **`Uninstall Autostart.bat`** — stop launching it at login.
 
-It simply drops a shortcut in your Startup folder that runs `pythonw launch.py` (auto
-USB/Bluetooth). You can also drive it directly: `python procon2\autostart.py install|uninstall|status|stop`.
+Both simply drop a shortcut in your Startup folder (`pythonw gui.py --minimized --start` for
+the app, `pythonw launch.py` for the bare bridge). You can also drive it directly:
+`python procon2\autostart.py install|uninstall|status|stop`.
 
 ## Wireless (Bluetooth) — optional
 
@@ -103,6 +133,24 @@ USB path stays zero-dependency.
 
 See [`procon2/README.md`](procon2/README.md) for the reverse-engineering notes: the report
 layout, the wake sequence, the haptic format, and a file-by-file breakdown.
+
+## Tests and building
+
+```powershell
+python -m unittest discover -s tests     # unit tests (the window tests need tkinter + a desktop)
+python procon2\gui.py --selftest         # builds every page in both themes, then exits
+build_exe.bat                            # dist\Switch2ProBridge.exe (PyInstaller)
+iscc installer\Switch2ProBridge.iss      # dist\Switch2ProBridge-Setup-x.y.z.exe (Inno Setup 6)
+```
+
+The version number lives in `procon2/version.py`; the exe's file properties and the update
+check both read it. Every push runs the tests, the self-test and both builds on Windows
+(`.github/workflows/ci.yml`) and attaches the portable build and the installer to the run.
+The update check compares that version with the newest GitHub release, so tag releases as
+`v1.2.0`.
+
+The interface is plain `tkinter` with a theme drawn at runtime (`procon2/theme.py`), so the
+app still needs **no third-party packages**.
 
 ## Troubleshooting
 

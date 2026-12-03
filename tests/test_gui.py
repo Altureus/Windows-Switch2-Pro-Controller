@@ -1,0 +1,482 @@
+"""Tests for the control panel against a REAL Tk window.
+
+Skipped where tkinter or a display is missing (run them with a desktop session,
+or under Xvfb on Linux). The tray icon, the bridge process, autostart and the
+update check are faked, so nothing here touches the real system.
+
+    python -m unittest discover -s tests
+"""
+import json
+import os
+import tempfile
+import unittest
+from unittest import mock
+
+import _support
+
+HAVE_TK = _support.tk_available()
+if HAVE_TK:
+    import tkinter as tk
+
+    import gui
+    import remap
+
+
+class FakeTray:
+    def __init__(self, on_command):
+        self.on_command = on_command
+        self.notifications, self.tooltips, self.menus = [], [], []
+        self.stopped = False
+
+    def notify(self, title, message):
+        self.notifications.append((title, message))
+        return True
+
+    def set_tooltip(self, text):
+        self.tooltips.append(text)
+        return True
+
+    def set_menu(self, items):
+        self.menus.append(list(items))
+
+    def stop(self):
+        self.stopped = True
+
+
+class FakeProc:
+    def __init__(self, lines=()):
+        self.stdout = iter(lines)
+        self.terminated = False
+        self.code = None
+
+    def poll(self):
+        return self.code
+
+    def terminate(self):
+        self.terminated = True
+        self.code = 1
+
+
+@unittest.skipUnless(HAVE_TK, "needs tkinter and a display")
+class GuiTestBase(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.settings_file = os.path.join(self.tmp.name, "settings.json")
+        for p in (mock.patch.dict(os.environ, {"APPDATA": self.tmp.name}),
+                  # no reader threads: tests feed bridge output in by hand
+                  mock.patch.object(gui.threading, "Thread"),
+                  mock.patch.object(gui, "driver_installed", return_value=True),
+                  mock.patch.object(gui.autostart, "is_installed", return_value=False),
+                  mock.patch.object(gui.autostart, "_running_pids", return_value=[])):
+            p.start()
+            self.addCleanup(p.stop)
+        self.trays = []
+        self.apps = []
+        self.addCleanup(self._destroy_all)
+
+    def _destroy_all(self):
+        for app in self.apps:
+            try:
+                app._destroy()
+            except Exception:
+                pass
+
+    def make_app(self, with_tray=True, **kw):
+        def make_tray(on_command):
+            t = FakeTray(on_command)
+            self.trays.append(t)
+            return t
+        root = tk.Tk()
+        app = gui.App(root, make_tray=make_tray if with_tray else None,
+                      settings_file=self.settings_file, background=False, scale=1.0, **kw)
+        self.apps.append(app)
+        root.update()
+        return app
+
+    def log(self, app):
+        return app.log_text()
+
+    def saved(self):
+        with open(self.settings_file, encoding="utf-8") as f:
+            return json.load(f)
+
+
+class WindowTests(GuiTestBase):
+    def test_every_page_builds_in_both_themes(self):
+        app = self.make_app()
+        gui._selftest(app.root, app)
+        self.assertEqual(app.theme.mode, "dark")
+        self.assertEqual(set(app.w.pages), {key for key, _l, _i in gui.PAGES})
+        self.assertTrue(app.status.connected)
+
+    def test_theme_switch_keeps_the_log_and_saves_the_choice(self):
+        app = self.make_app()
+        app.set_theme("dark")
+        app._log("remember me")
+        app.set_theme("light")
+        self.assertEqual(app.theme.mode, "light")
+        self.assertIn("remember me", app.w.log.get("1.0", "end"))
+        self.assertEqual(self.saved()["theme"], "light")
+
+    def test_settings_are_restored_next_launch(self):
+        app = self.make_app()
+        app.mode_var.set("bluetooth")
+        app._on_mode()
+        app.bool_vars["close_to_tray"].set(False)
+        app._on_bool("close_to_tray")
+        again = self.make_app()
+        self.assertEqual(again.mode_var.get(), "bluetooth")
+        self.assertFalse(again.bool_vars["close_to_tray"].get())
+
+    def test_window_is_shown_on_a_normal_launch(self):
+        app = self.make_app()
+        self.assertEqual(app.root.state(), "normal")
+
+    def test_starts_hidden_in_the_tray_when_asked(self):
+        app = self.make_app(minimized=True)
+        self.assertEqual(app.root.state(), "withdrawn")
+
+    def test_start_minimized_setting_hides_the_window(self):
+        app = self.make_app()
+        app.bool_vars["start_minimized"].set(True)
+        app._on_bool("start_minimized")
+        self.assertEqual(self.make_app().root.state(), "withdrawn")
+
+    def test_starts_on_the_taskbar_when_there_is_no_tray(self):
+        app = self.make_app(with_tray=False, minimized=True)
+        # "iconic" on Windows; a bare X server without a window manager says "normal".
+        # Either way it must not be withdrawn, or nothing could bring it back.
+        self.assertNotEqual(app.root.state(), "withdrawn")
+
+    def test_a_failing_handler_is_logged_instead_of_lost(self):
+        app = self.make_app()
+        with mock.patch.object(gui.sys, "stderr", None):       # as in the windowed exe
+            app.root.after(0, lambda: 1 / 0)
+            app.root.update()
+        self.assertIn("Internal error: ZeroDivisionError", self.log(app))
+
+    def test_one_bad_event_does_not_stop_the_queue(self):
+        app = self.make_app()
+        app._events.put(("update",))               # malformed: raises inside the handler
+        app._events.put(("tray", "toggle"))
+        with mock.patch.object(app, "toggle") as toggle:
+            app.pump()
+        toggle.assert_called_once()
+        self.assertIn("Internal error", self.log(app))
+
+
+class CloseToTrayTests(GuiTestBase):
+    def test_x_hides_to_tray_and_keeps_bridge_running(self):
+        app = self.make_app()
+        proc = app.proc = FakeProc()
+        app.on_close()
+        self.assertEqual(app.root.state(), "withdrawn")
+        self.assertFalse(proc.terminated)
+        self.assertFalse(app._closing)
+
+    def test_first_close_shows_notification_once(self):
+        app = self.make_app()
+        app.proc = FakeProc()
+        app.on_close()
+        tray = self.trays[0]
+        self.assertEqual(len(tray.notifications), 1)
+        title, message = tray.notifications[0]
+        self.assertIn("still running", title)
+        self.assertIn("Exit", message)
+        app.show_window()
+        app.on_close()
+        self.assertEqual(len(tray.notifications), 1)
+        second = self.make_app()
+        second.on_close()
+        self.assertEqual(self.trays[1].notifications, [])
+
+    def test_tray_commands_run_on_the_ui_thread(self):
+        app = self.make_app()
+        app.on_close()
+        self.trays[0].on_command("show")          # as if called from the tray thread
+        self.assertEqual(app.root.state(), "withdrawn")
+        app.pump()
+        self.assertEqual(app.root.state(), "normal")
+
+    def test_tray_exit_stops_bridge_and_quits(self):
+        app = self.make_app()
+        proc = app.proc = FakeProc()
+        app.on_close()
+        self.trays[0].on_command("exit")
+        app.pump()
+        self.assertTrue(proc.terminated)
+        self.assertTrue(self.trays[0].stopped)
+        self.assertTrue(app._closing)
+
+    def test_tray_menu_offers_start_then_stop(self):
+        app = self.make_app()
+        self.assertIn(("toggle", "Start bridge"), self.trays[0].menus[-1])
+        with mock.patch.object(gui.subprocess, "Popen", return_value=FakeProc()):
+            self.trays[0].on_command("toggle")
+            app.pump()
+        self.assertTrue(app.running())
+        self.assertIn(("toggle", "Stop bridge"), self.trays[0].menus[-1])
+        self.assertEqual(self.trays[0].menus[-1][-1], ("exit", "Exit"))
+
+    def test_x_quits_when_close_to_tray_is_off_or_there_is_no_tray(self):
+        app = self.make_app()
+        app.bool_vars["close_to_tray"].set(False)
+        app._on_bool("close_to_tray")
+        proc = app.proc = FakeProc()
+        app.on_close()
+        self.assertTrue(proc.terminated)
+        self.assertTrue(app._closing)
+
+        other = self.make_app(with_tray=False)
+        other.on_close()
+        self.assertTrue(other._closing)
+
+    def test_broken_tray_falls_back_to_quit_on_close(self):
+        root = tk.Tk()
+
+        def broken(on_command):
+            raise OSError("no shell")
+        app = gui.App(root, make_tray=broken, settings_file=self.settings_file,
+                      background=False, scale=1.0)
+        self.apps.append(app)
+        self.assertIsNone(app.tray)
+        self.assertIn("Tray icon unavailable", self.log(app))
+        app.on_close()
+        self.assertTrue(app._closing)
+
+
+class BridgeTests(GuiTestBase):
+    def start(self, app, lines=()):
+        self.popen = mock.patch.object(gui.subprocess, "Popen",
+                                       side_effect=lambda *a, **k: FakeProc(lines))
+        popen = self.popen.start()
+        self.addCleanup(self.popen.stop)
+        app.start()
+        return popen
+
+    def test_start_command_follows_the_settings(self):
+        app = self.make_app()
+        app.mode_var.set("bluetooth")
+        app._on_mode()
+        app.bool_vars["debug"].set(True)
+        app._on_bool("debug")
+        popen = self.start(app)
+        cmd = popen.call_args[0][0]
+        self.assertTrue(cmd[2].endswith("launch.py"))
+        self.assertIn("--bluetooth", cmd)
+        self.assertIn("--debug", cmd)
+        self.assertEqual(cmd[cmd.index("--config") + 1], self.settings_file)
+        self.assertTrue(app.running())
+
+    def test_connect_and_disconnect_are_logged_with_timestamps(self):
+        app = self.make_app()
+        self.start(app)
+        app._on_line("[ble-bridge] connected to AA:BB:CC:DD:EE:FF.")
+        app._on_line("[ble-bridge] controller disconnected -- holding the pad, reconnecting...")
+        events = [ln for ln in self.log(app).splitlines() if "Controller " in ln and "ECTED" in ln]
+        self.assertEqual(len(events), 2)
+        self.assertRegex(events[0], r"^\d\d:\d\d:\d\d  Controller CONNECTED over Bluetooth "
+                                    r"\(AA:BB:CC:DD:EE:FF\)$")
+        self.assertRegex(events[1], r"^\d\d:\d\d:\d\d  Controller DISCONNECTED from Bluetooth")
+        self.assertIn("Waiting for controller", self.trays[0].tooltips[-1])
+
+    def test_usb_connect_is_logged_too(self):
+        app = self.make_app()
+        self.start(app)
+        app._on_line("[bridge] attached to 'Pro Controller' (report len 64). Translating.")
+        self.assertIn("Controller CONNECTED over USB (Pro Controller)", self.log(app))
+        self.assertIn("Connected", self.trays[0].tooltips[-1])
+
+    def test_retry_errors_are_not_logged_as_disconnects(self):
+        app = self.make_app()
+        self.start(app)
+        app._on_line("[ble-bridge] connection error (TimeoutError: ) -- retrying...")
+        app._on_line("[ble-bridge] connection error (TimeoutError: ) -- retrying...")
+        self.assertNotIn("DISCONNECTED", self.log(app))
+
+    def test_notifications_only_while_hidden(self):
+        app = self.make_app()
+        self.start(app)
+        app._on_line("[ble-bridge] connected to AA:BB:CC:DD:EE:FF.")
+        self.assertEqual(self.trays[0].notifications, [])
+        os.makedirs(os.path.dirname(gui._tray_hint_path()), exist_ok=True)
+        with open(gui._tray_hint_path(), "w") as f:     # the first-close hint was already shown
+            f.write("1")
+        app.on_close()
+        app._on_line("[ble-bridge] controller disconnected -- holding the pad, reconnecting...")
+        app._on_line("[ble-bridge] connected to AA:BB:CC:DD:EE:FF.")
+        titles = [t for t, _m in self.trays[0].notifications]
+        self.assertEqual(titles, ["Controller disconnected", "Controller connected"])
+        app.bool_vars["notify_connection"].set(False)
+        app._on_bool("notify_connection")
+        app._on_line("[ble-bridge] controller disconnected -- holding the pad, reconnecting...")
+        self.assertEqual(len(self.trays[0].notifications), 2)
+
+    def test_home_page_shows_live_status(self):
+        app = self.make_app()
+        self.assertEqual(app.w.hero_title.cget("text"), "Bridge is stopped")
+        self.start(app)
+        self.assertEqual(app.w.hero_title.cget("text"), "Waiting for your controller")
+        app._on_line("[ble-bridge] >>> In Dolphin, choose device  XInput/2/Gamepad  <<<")
+        app._on_line("[ble-bridge] connected to AA:BB:CC:DD:EE:FF.")
+        app._on_line("[ble-bridge] live:   250 reports/s (1250 total)")
+        self.assertEqual(app.w.hero_title.cget("text"), "Controller connected")
+        self.assertEqual(app.w.tiles["pad"][0].cget("text"), "XInput 2")
+        self.assertEqual(app.w.tiles["rate"][0].cget("text"), "250 Hz")
+        self.assertIn("XInput/2/Gamepad", app.w.guide.cget("text"))
+        app._copy_device()
+        self.assertEqual(app.root.clipboard_get(), "XInput/2/Gamepad")
+
+    def test_stop_and_exit_of_the_process(self):
+        app = self.make_app()
+        self.start(app, lines=["[ble-bridge] connected to AA:BB:CC:DD:EE:FF.\n"])
+        proc = app.proc
+        app._reader(proc)                       # what the reader thread does
+        app.pump()
+        self.assertFalse(app.running())
+        self.assertIn("Controller DISCONNECTED from Bluetooth (bridge stopped)", self.log(app))
+        self.assertIn("Bridge stopped.", self.log(app))
+        self.assertEqual(app.w.hero_title.cget("text"), "Bridge is stopped")
+
+    def test_unexpected_exit_is_reported(self):
+        app = self.make_app()
+        self.start(app)
+        app.proc.code = 3
+        app._events.put(("exit", app.proc))
+        app.pump()
+        self.assertIn("stopped unexpectedly (exit code 3)", self.log(app))
+
+    def test_restart_starts_again_after_the_old_process_ends(self):
+        app = self.make_app()
+        popen = self.start(app)
+        first = app.proc
+        app.restart()
+        self.assertTrue(first.terminated)
+        app._events.put(("exit", first))
+        app.pump()
+        self.assertEqual(popen.call_count, 2)
+        self.assertTrue(app.running())
+
+    def test_output_from_an_old_process_is_ignored(self):
+        app = self.make_app()
+        self.start(app)
+        app._events.put(("line", FakeProc(), "[ble-bridge] connected to AA:BB:CC:DD:EE:FF."))
+        app.pump()
+        self.assertFalse(app.status.connected)
+
+    def test_missing_driver_is_flagged(self):
+        app = self.make_app()
+        self.start(app)
+        app._on_line("vigem.ViGEmError: vigem_connect failed: BUS_NOT_FOUND")
+        self.assertIs(app.driver, False)
+        self.assertEqual(app.w.tiles["driver"][0].cget("text"), "Not installed")
+        self.assertEqual(app._banner_key[0], ("driver",))
+
+
+class MappingTests(GuiTestBase):
+    def test_preset_updates_the_grid_and_the_file(self):
+        app = self.make_app()
+        app.layout_var.set("positions")
+        app._on_layout()
+        self.assertEqual(app.w.combos["A"].get(), remap.TARGETS["B"][0])
+        self.assertEqual(self.saved()["mapping"], remap.POSITIONS_MAPPING)
+        self.assertFalse(app.pending_restart)          # bridge isn't running
+
+    def test_editing_one_button_becomes_custom_and_asks_for_a_restart(self):
+        app = self.make_app()
+        app.proc = FakeProc()
+        app.w.combos["C"].set(remap.TARGETS["GUIDE"][0])
+        app._on_map("C")
+        self.assertEqual(self.saved()["mapping"]["C"], "GUIDE")
+        self.assertEqual(app.layout_var.get(), "custom")
+        self.assertTrue(app.pending_restart)
+        self.assertIn(("restart",), app._banner_key)
+
+    def test_reset_restores_defaults(self):
+        app = self.make_app()
+        app.set_mapping(remap.POSITIONS_MAPPING)
+        app.deadzone_var.set(20)
+        app._on_deadzone_done()
+        app.bool_vars["rumble"].set(False)
+        app._on_bool("rumble")
+        self.assertEqual(self.saved()["deadzone"], 0.2)
+        self.assertFalse(self.saved()["rumble"])
+        app.reset_mapping()
+        saved = self.saved()
+        self.assertEqual(saved["mapping"], remap.DEFAULT_MAPPING)
+        self.assertEqual(saved["deadzone"], remap.DEFAULT_DEADZONE)
+        self.assertTrue(saved["rumble"])
+        self.assertEqual(app.layout_var.get(), "labels")
+
+    def test_tester_shows_the_pad_state(self):
+        app = self.make_app()
+        app.proc = FakeProc()
+        app._on_line("[bridge] >>> In Dolphin, choose device  XInput/0/Gamepad  <<<")
+        app.read_pad = lambda slot: {"buttons": 0x1000, "lt": 255, "rt": 0,
+                                     "lx": 32767, "ly": 0, "rx": 0, "ry": 0}
+        app.show_page("tester")
+        view = app.w.tester
+        on = app.theme.on
+        self.assertEqual(view.itemcget(view._items["A"][0], "image"), str(on("t_round_on", "tester_body")))
+        self.assertEqual(view.itemcget(view._items["B"][0], "image"), str(on("t_round", "tester_body")))
+        self.assertEqual(view.itemcget(view._items["LT"][0], "image"), str(on("t_bar_on", "card")))
+        x, _y = view.coords(view._sticks["L"])
+        self.assertEqual(x, view.STICKS["L"][0] + view.STICK_TRAVEL)
+
+
+class LogAndUpdateTests(GuiTestBase):
+    def test_copy_save_clear(self):
+        app = self.make_app()
+        app._log("hello log")
+        app.copy_log()
+        self.assertIn("hello log", app.root.clipboard_get())
+        target = os.path.join(self.tmp.name, "out.txt")
+        self.assertTrue(app.save_log(target))
+        with open(target, encoding="utf-8") as f:
+            self.assertIn("hello log", f.read())
+        app.clear_log()
+        self.assertEqual(app.w.log.get("1.0", "end").strip(), "")
+
+    def test_log_is_capped(self):
+        app = self.make_app()
+        with mock.patch.object(gui, "LOG_LIMIT", 50):
+            for i in range(120):
+                app._log(f"line {i}")
+        lines = int(app.w.log.index("end-1c").split(".")[0])
+        self.assertLessEqual(lines, 52)
+        self.assertIn("line 119", app.w.log.get("1.0", "end"))
+
+    def test_update_available_shows_a_banner(self):
+        app = self.make_app()
+        with mock.patch.object(gui.updates, "check",
+                               return_value=("update", {"tag": "v9.0.0", "url": "", "name": ""})):
+            app.check_updates(manual=True)
+            app.pump()
+        self.assertIn(("update", "v9.0.0"), app._banner_key)
+        self.assertIn("9.0.0", app.w.update_text.cget("text"))
+
+    def test_update_check_failure_is_quiet_unless_asked(self):
+        app = self.make_app()
+        with mock.patch.object(gui.updates, "check", return_value=("error", "offline")):
+            app.check_updates(manual=False)
+            app.pump()
+            self.assertEqual(app.update_note, "")
+            app.check_updates(manual=True)
+            app.pump()
+        self.assertIn("Couldn't check", app.update_note)
+
+    def test_autostart_toggle(self):
+        app = self.make_app()
+        with mock.patch.object(gui.autostart, "install") as install, \
+                mock.patch.object(gui.autostart, "is_installed", return_value=True):
+            app.autostart_var.set(True)
+            app._on_autostart()
+            app.pump()
+        install.assert_called_once_with(gui=True)
+        self.assertTrue(app.autostart_var.get())
+        self.assertIn("Start with Windows is now on.", self.log(app))
+
+
+if __name__ == "__main__":
+    unittest.main()

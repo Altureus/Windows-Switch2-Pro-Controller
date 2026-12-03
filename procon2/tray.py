@@ -6,14 +6,19 @@ Used by gui.py so closing the window hides it to the tray instead of quitting
 (the bridge keeps running). No third-party packages: the icon lives on its own
 thread with a hidden window and a Win32 message loop.
 
-    icon = TrayIcon("Switch 2 Pro Controller", icon_path, on_show=..., on_exit=...)
+    icon = TrayIcon("Switch 2 Pro Controller", icon_path, on_command=handler)
     if icon.start():            # False off Windows or if the shell refuses the icon
+        icon.set_menu([("show", "Open"), None, ("toggle", "Start bridge"), None, ("exit", "Exit")])
         icon.notify("Still running", "Right-click the tray icon to exit.")
         icon.set_tooltip("Switch 2 Pro -- Bluetooth connected")
         ...
         icon.stop()
 
-on_show / on_exit are called on the TRAY thread -- marshal them to your UI thread.
+on_command(key) is called on the TRAY thread -- marshal it to your UI thread. Clicking
+the icon (or a notification) sends "show"; menu items send their own key.
+
+Also here: single_instance() / signal_running_instance(), so launching the app a
+second time just brings the first window back instead of creating a second pad.
 """
 import ctypes
 import os
@@ -48,9 +53,14 @@ IDI_APPLICATION = 32512
 MF_STRING, MF_SEPARATOR = 0x0000, 0x0800
 TPM_RIGHTBUTTON, TPM_NONOTIFY, TPM_RETURNCMD = 0x0002, 0x0080, 0x0100
 
-ID_SHOW, ID_EXIT = 1, 2
+SW_RESTORE = 9
+ERROR_ALREADY_EXISTS = 183
 
 CLASS_NAME = "Switch2ProBridgeTray"
+SHOW_MESSAGE = "Switch2ProBridge.ShowWindow"     # registered message: "bring the window back"
+MUTEX_NAME = "Switch2ProBridge.SingleInstance"
+
+DEFAULT_MENU = (("show", "Show window"), None, ("exit", "Exit"))
 
 
 def _structs():
@@ -130,11 +140,12 @@ def _bind(LRESULT, WNDPROC, WNDCLASSW, NOTIFYICONDATAW):
 class TrayIcon:
     """A notification-area icon with a Show / Exit menu and balloon notifications."""
 
-    def __init__(self, tooltip, icon_path=None, on_show=None, on_exit=None):
+    def __init__(self, tooltip, icon_path=None, on_command=None, menu=DEFAULT_MENU):
         self.tooltip = tooltip[:127]
         self.icon_path = icon_path
-        self.on_show = on_show or (lambda: None)
-        self.on_exit = on_exit or (lambda: None)
+        self.on_command = on_command or (lambda key: None)
+        self._menu = tuple(menu)
+        self._show_message = 0
         self._hwnd = None
         self._hicon = None
         self._owns_icon = False
@@ -171,6 +182,10 @@ class TrayIcon:
         nid = self._nid(NIF_TIP)
         nid.szTip = self.tooltip
         return bool(self._shell.Shell_NotifyIconW(NIM_MODIFY, ctypes.byref(nid)))
+
+    def set_menu(self, items):
+        """items: (key, label) pairs, None for a separator. The first item is the default."""
+        self._menu = tuple(items)
 
     def stop(self):
         """Remove the icon and end the tray thread."""
@@ -210,11 +225,17 @@ class TrayIcon:
     def _show_menu(self):
         u = self._user
         menu = u.CreatePopupMenu()
+        keys, cmd = {}, 0
         try:
-            u.AppendMenuW(menu, MF_STRING, ID_SHOW, "Show window")
-            u.AppendMenuW(menu, MF_SEPARATOR, 0, None)
-            u.AppendMenuW(menu, MF_STRING, ID_EXIT, "Exit")
-            u.SetMenuDefaultItem(menu, ID_SHOW, 0)
+            for it in self._menu:
+                if it is None:
+                    u.AppendMenuW(menu, MF_SEPARATOR, 0, None)
+                else:
+                    ident = len(keys) + 1
+                    keys[ident] = it[0]
+                    u.AppendMenuW(menu, MF_STRING, ident, it[1])
+            if keys:
+                u.SetMenuDefaultItem(menu, 1, 0)
             pt = wintypes.POINT()
             u.GetCursorPos(ctypes.byref(pt))
             u.SetForegroundWindow(self._hwnd)   # so the menu closes when you click away
@@ -223,19 +244,20 @@ class TrayIcon:
             u.PostMessageW(self._hwnd, WM_NULL, 0, 0)
         finally:
             u.DestroyMenu(menu)
-        if cmd == ID_SHOW:
-            self.on_show()
-        elif cmd == ID_EXIT:
-            self.on_exit()
+        if cmd in keys:
+            self.on_command(keys[cmd])
 
     def _wndproc(self, hwnd, msg, wparam, lparam):
         try:
             if msg == WM_TRAY:
                 event = lparam & 0xFFFF
                 if event in (WM_LBUTTONUP, WM_LBUTTONDBLCLK, NIN_BALLOONUSERCLICK):
-                    self.on_show()
+                    self.on_command("show")
                 elif event in (WM_RBUTTONUP, WM_CONTEXTMENU):
                     self._show_menu()
+                return 0
+            if self._show_message and msg == self._show_message:
+                self.on_command("show")     # a second launch asked us to come forward
                 return 0
             if self._taskbar_created and msg == self._taskbar_created:
                 self._add_icon()            # Explorer restarted: put the icon back
@@ -267,6 +289,7 @@ class TrayIcon:
             wc.lpszClassName = CLASS_NAME
             u.RegisterClassW(ctypes.byref(wc))   # 0 if already registered: fine
             self._taskbar_created = u.RegisterWindowMessageW("TaskbarCreated")
+            self._show_message = u.RegisterWindowMessageW(SHOW_MESSAGE)
             # a normal (never shown) top-level window: message-only windows can't
             # own the popup menu properly
             self._hwnd = u.CreateWindowExW(0, CLASS_NAME, CLASS_NAME, 0, 0, 0, 0, 0,
@@ -290,3 +313,54 @@ class TrayIcon:
         if self._owns_icon and self._hicon:
             u.DestroyIcon(self._hicon)
         self._hwnd = None
+
+
+# ---- single instance -------------------------------------------------------
+_mutex_handle = None     # kept for the life of the process
+
+
+def single_instance():
+    """True if this is the only running copy of the app (always True off Windows)."""
+    global _mutex_handle
+    if os.name != "nt":
+        return True
+    try:
+        k = ctypes.WinDLL("kernel32", use_last_error=True)
+        k.CreateMutexW.argtypes = [ctypes.c_void_p, wintypes.BOOL, wintypes.LPCWSTR]
+        k.CreateMutexW.restype = wintypes.HANDLE
+        k.CloseHandle.argtypes = [wintypes.HANDLE]
+        handle = k.CreateMutexW(None, False, MUTEX_NAME)
+        if handle and ctypes.get_last_error() == ERROR_ALREADY_EXISTS:
+            k.CloseHandle(handle)
+            return False
+        _mutex_handle = handle
+        return True
+    except Exception:
+        return True          # never block startup because the check itself failed
+
+
+def signal_running_instance(window_title=None):
+    """Ask the copy that is already running to show its window. True if it was reached."""
+    if os.name != "nt":
+        return False
+    try:
+        u = ctypes.WinDLL("user32")
+        u.FindWindowW.argtypes = [wintypes.LPCWSTR, wintypes.LPCWSTR]
+        u.FindWindowW.restype = wintypes.HWND
+        u.PostMessageW.argtypes = [wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM]
+        u.RegisterWindowMessageW.argtypes = [wintypes.LPCWSTR]
+        u.RegisterWindowMessageW.restype = wintypes.UINT
+        u.ShowWindow.argtypes = [wintypes.HWND, ctypes.c_int]
+        u.SetForegroundWindow.argtypes = [wintypes.HWND]
+        hwnd = u.FindWindowW(CLASS_NAME, None)
+        if hwnd:
+            return bool(u.PostMessageW(hwnd, u.RegisterWindowMessageW(SHOW_MESSAGE), 0, 0))
+        if window_title:                       # no tray there: raise the window directly
+            hwnd = u.FindWindowW(None, window_title)
+            if hwnd:
+                u.ShowWindow(hwnd, SW_RESTORE)
+                u.SetForegroundWindow(hwnd)
+                return True
+    except Exception:
+        pass
+    return False

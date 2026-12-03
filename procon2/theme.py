@@ -1,0 +1,809 @@
+#!/usr/bin/env python3
+r"""
+theme.py -- the control panel's look: colours, fonts and a custom ttk theme.
+
+Everything is drawn at runtime with a tiny pure-Python anti-aliased rasteriser
+(rounded rectangles, circles and line strokes -> PNG -> tk.PhotoImage), so the
+app gets rounded cards, pill buttons, toggle switches and crisp icons at any
+display scale with NO third-party packages and NO image files to ship.
+
+    theme = Theme(root, "dark", scale)     # builds shapes + ttk styles
+    theme.c["accent"], theme.font("title"), theme.px(12)
+    theme.on("dot_green", "card")          # that shape, flattened onto the card colour
+
+Images are flattened onto the colour they sit on (so they are fully opaque) wherever
+that colour is known, because Tk draws opaque images far faster than soft-alpha ones.
+"""
+import base64
+import math
+import struct
+import zlib
+
+# ---------------------------------------------------------------------------
+# Colours
+# ---------------------------------------------------------------------------
+PALETTES = {
+    "dark": {
+        "bg": "#0f1216", "side": "#0a0c10", "card": "#171b22", "card_border": "#252b35",
+        "inset": "#0e1116", "inset_border": "#1f252e",
+        "text": "#e9ecf1", "muted": "#9aa4b5", "faint": "#6b7587",
+        "accent": "#4f8cff", "accent_hover": "#6b9fff", "accent_press": "#3e77e3",
+        "on_accent": "#ffffff", "accent_soft": "#182742",
+        "control": "#222933", "control_hover": "#2b3340", "control_press": "#1c222b",
+        "control_border": "#353e4c",
+        "success": "#3fb950", "warning": "#e3b341", "danger": "#f85149",
+        "warning_soft": "#2e2710", "danger_soft": "#311719", "success_soft": "#12281a",
+        "nav_sel": "#1a2230", "nav_hover": "#12161d",
+        "switch_off": "#2a323e", "knob_off": "#9aa4b5",
+        "scroll": "#2f3743", "scroll_hover": "#414b5a",
+        "log_text": "#cdd6e3",
+    },
+    "light": {
+        "bg": "#f3f5f8", "side": "#e8ebf1", "card": "#ffffff", "card_border": "#dce1e9",
+        "inset": "#f5f6f9", "inset_border": "#e3e7ee",
+        "text": "#1a1f29", "muted": "#5a6475", "faint": "#8791a3",
+        "accent": "#2f6fed", "accent_hover": "#4a84f3", "accent_press": "#245bcb",
+        "on_accent": "#ffffff", "accent_soft": "#e4edfd",
+        "control": "#f5f6f9", "control_hover": "#eceff4", "control_press": "#e1e5ec",
+        "control_border": "#cdd4de",
+        "success": "#1a7f37", "warning": "#9a6700", "danger": "#cf222e",
+        "warning_soft": "#fff6d9", "danger_soft": "#ffe9e9", "success_soft": "#e2f5e7",
+        "nav_sel": "#ffffff", "nav_hover": "#dde2ea",
+        "switch_off": "#d3d9e2", "knob_off": "#ffffff",
+        "scroll": "#c5ccd7", "scroll_hover": "#a9b2c0",
+        "log_text": "#2a313d",
+    },
+}
+
+
+def hex_rgb(color):
+    c = color.lstrip("#")
+    return int(c[0:2], 16), int(c[2:4], 16), int(c[4:6], 16)
+
+
+def mix(a, b, t):
+    """Blend hex colours: t=0 -> a, t=1 -> b."""
+    ra, ga, ba = hex_rgb(a)
+    rb, gb, bb = hex_rgb(b)
+    return "#%02x%02x%02x" % (round(ra + (rb - ra) * t), round(ga + (gb - ga) * t),
+                              round(ba + (bb - ba) * t))
+
+
+def system_mode():
+    """'dark' or 'light' from the Windows "app mode" setting (dark if unknown)."""
+    try:
+        import winreg
+        key = winreg.OpenKey(
+            winreg.HKEY_CURRENT_USER,
+            r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize")
+        try:
+            value, _ = winreg.QueryValueEx(key, "AppsUseLightTheme")
+        finally:
+            winreg.CloseKey(key)
+        return "light" if value else "dark"
+    except Exception:
+        return "dark"
+
+
+def resolve_mode(setting):
+    return setting if setting in ("dark", "light") else system_mode()
+
+
+# ---------------------------------------------------------------------------
+# A tiny anti-aliased rasteriser (signed-distance shapes -> RGBA -> PNG)
+# ---------------------------------------------------------------------------
+def sd_round_rect(x0, y0, x1, y1, r):
+    cx, cy = (x0 + x1) / 2.0, (y0 + y1) / 2.0
+    hx, hy = (x1 - x0) / 2.0 - r, (y1 - y0) / 2.0 - r
+
+    def sdf(px, py):
+        dx, dy = abs(px - cx) - hx, abs(py - cy) - hy
+        ox, oy = (dx if dx > 0 else 0.0), (dy if dy > 0 else 0.0)
+        return math.sqrt(ox * ox + oy * oy) + min(max(dx, dy), 0.0) - r
+    return sdf
+
+
+def sd_circle(cx, cy, r):
+    def sdf(px, py):
+        return math.hypot(px - cx, py - cy) - r
+    return sdf
+
+
+def sd_segment(x1, y1, x2, y2, half_width):
+    dx, dy = x2 - x1, y2 - y1
+    len2 = dx * dx + dy * dy
+
+    def sdf(px, py):
+        if len2 == 0:
+            return math.hypot(px - x1, py - y1) - half_width
+        t = ((px - x1) * dx + (py - y1) * dy) / len2
+        t = 0.0 if t < 0 else 1.0 if t > 1 else t
+        return math.hypot(px - (x1 + t * dx), py - (y1 + t * dy)) - half_width
+    return sdf
+
+
+def sd_outline(sdf, width):
+    """The band of `width` just inside a shape's edge."""
+    def out(px, py):
+        d = sdf(px, py)
+        return max(d, -d - width)
+    return out
+
+
+class Raster:
+    """An RGBA canvas you fill with signed-distance shapes, then export as PNG."""
+
+    def __init__(self, width, height):
+        self.w, self.h = max(1, int(width)), max(1, int(height))
+        self.buf = [0.0] * (self.w * self.h * 4)     # straight (non-premultiplied) RGBA 0..1
+
+    def fill(self, sdf, color, alpha=1.0, box=None):
+        r, g, b = (v / 255.0 for v in hex_rgb(color))
+        x0, y0, x1, y1 = box or (0, 0, self.w, self.h)
+        x0, y0 = max(0, int(math.floor(x0))), max(0, int(math.floor(y0)))
+        x1, y1 = min(self.w, int(math.ceil(x1))), min(self.h, int(math.ceil(y1)))
+        buf, w = self.buf, self.w
+        for y in range(y0, y1):
+            py = y + 0.5
+            i = (y * w + x0) * 4
+            for x in range(x0, x1):
+                cov = 0.5 - sdf(x + 0.5, py)
+                if cov > 0.0:
+                    sa = (1.0 if cov > 1.0 else cov) * alpha
+                    da = buf[i + 3]
+                    oa = sa + da * (1.0 - sa)
+                    if oa > 0.0:
+                        k = da * (1.0 - sa)
+                        buf[i] = (r * sa + buf[i] * k) / oa
+                        buf[i + 1] = (g * sa + buf[i + 1] * k) / oa
+                        buf[i + 2] = (b * sa + buf[i + 2] * k) / oa
+                        buf[i + 3] = oa
+                i += 4
+        return self
+
+    # -- convenience shapes ---------------------------------------------------
+    def round_rect(self, x0, y0, x1, y1, r, color, alpha=1.0):
+        r = max(0.0, min(r, (x1 - x0) / 2.0, (y1 - y0) / 2.0))
+        return self.fill(sd_round_rect(x0, y0, x1, y1, r), color, alpha, (x0, y0, x1, y1))
+
+    def round_rect_outline(self, x0, y0, x1, y1, r, width, color, alpha=1.0):
+        r = max(0.0, min(r, (x1 - x0) / 2.0, (y1 - y0) / 2.0))
+        return self.fill(sd_outline(sd_round_rect(x0, y0, x1, y1, r), width), color, alpha,
+                         (x0, y0, x1, y1))
+
+    def circle(self, cx, cy, r, color, alpha=1.0):
+        return self.fill(sd_circle(cx, cy, r), color, alpha,
+                         (cx - r - 1, cy - r - 1, cx + r + 1, cy + r + 1))
+
+    def circle_outline(self, cx, cy, r, width, color, alpha=1.0):
+        return self.fill(sd_outline(sd_circle(cx, cy, r), width), color, alpha,
+                         (cx - r - 1, cy - r - 1, cx + r + 1, cy + r + 1))
+
+    def line(self, x1, y1, x2, y2, width, color, alpha=1.0):
+        hw = width / 2.0
+        return self.fill(sd_segment(x1, y1, x2, y2, hw), color, alpha,
+                         (min(x1, x2) - hw - 1, min(y1, y2) - hw - 1,
+                          max(x1, x2) + hw + 1, max(y1, y2) + hw + 1))
+
+    def polyline(self, points, width, color, alpha=1.0):
+        for (ax, ay), (bx, by) in zip(points, points[1:]):
+            self.line(ax, ay, bx, by, width, color, alpha)
+        return self
+
+    # -- export ---------------------------------------------------------------
+    def png(self, backdrop=None):
+        """PNG bytes. With a backdrop colour the image is flattened onto it and written
+        fully opaque (RGB) -- opaque images take Tk's fast drawing path, while images
+        with soft alpha make it read the screen back for every draw."""
+        raw = bytearray()
+        buf, w = self.buf, self.w
+        if backdrop is None:
+            for y in range(self.h):
+                raw.append(0)                               # filter: none
+                row = buf[y * w * 4:(y + 1) * w * 4]
+                raw.extend(min(255, max(0, int(v * 255.0 + 0.5))) for v in row)
+            color_type = 6
+        else:
+            br, bg, bb = (v / 255.0 for v in hex_rgb(backdrop))
+            for y in range(self.h):
+                raw.append(0)
+                i = y * w * 4
+                for _x in range(w):
+                    a = buf[i + 3]
+                    k = 1.0 - a
+                    raw.append(min(255, max(0, int((buf[i] * a + br * k) * 255.0 + 0.5))))
+                    raw.append(min(255, max(0, int((buf[i + 1] * a + bg * k) * 255.0 + 0.5))))
+                    raw.append(min(255, max(0, int((buf[i + 2] * a + bb * k) * 255.0 + 0.5))))
+                    i += 4
+            color_type = 2
+
+        def chunk(tag, data):
+            body = tag + data
+            return struct.pack(">I", len(data)) + body + struct.pack(">I", zlib.crc32(body))
+
+        return (b"\x89PNG\r\n\x1a\n"
+                + chunk(b"IHDR", struct.pack(">IIBBBBB", self.w, self.h, 8, color_type, 0, 0, 0))
+                + chunk(b"IDAT", zlib.compress(bytes(raw), 6))
+                + chunk(b"IEND", b""))
+
+    def stamp(self, other, ox, oy):
+        """Composite another Raster onto this one at (ox, oy)."""
+        for y in range(other.h):
+            for x in range(other.w):
+                j = (y * other.w + x) * 4
+                sa = other.buf[j + 3]
+                if sa <= 0.0 or not (0 <= x + ox < self.w and 0 <= y + oy < self.h):
+                    continue
+                i = ((y + oy) * self.w + x + ox) * 4
+                da = self.buf[i + 3]
+                oa = sa + da * (1.0 - sa)
+                k = da * (1.0 - sa)
+                for ch in range(3):
+                    self.buf[i + ch] = (other.buf[j + ch] * sa + self.buf[i + ch] * k) / oa
+                self.buf[i + 3] = oa
+        return self
+
+
+def png_size(data):
+    """(width, height) of PNG bytes -- used by the tests."""
+    return struct.unpack(">II", data[16:24])
+
+
+# ---------------------------------------------------------------------------
+# Icons: stroke drawings on a 20x20 design grid
+# ---------------------------------------------------------------------------
+# Each icon is a list of primitives:
+#   ("l", x1, y1, x2, y2)          line
+#   ("p", [(x, y), ...])           polyline
+#   ("c", cx, cy, r)               circle outline
+#   ("d", cx, cy, r)               filled dot
+#   ("r", x0, y0, x1, y1, radius)  rounded-rectangle outline
+ICONS = {
+    "home": [("p", [(3, 9.5), (10, 3.5), (17, 9.5)]),
+             ("p", [(5, 8.5), (5, 16.5), (15, 16.5), (15, 8.5)])],
+    "gamepad": [("r", 2, 5.5, 18, 14.5, 4.5), ("l", 5.2, 10, 8.2, 10), ("l", 6.7, 8.5, 6.7, 11.5),
+                ("d", 12.6, 11.1, 0.95), ("d", 14.8, 8.9, 0.95)],
+    "pulse": [("p", [(2, 10), (6, 10), (8.2, 4.5), (11.8, 15.5), (14, 10), (18, 10)])],
+    "list": [("l", 7, 5, 17, 5), ("l", 7, 10, 17, 10), ("l", 7, 15, 17, 15),
+             ("d", 3.5, 5, 1.0), ("d", 3.5, 10, 1.0), ("d", 3.5, 15, 1.0)],
+    "sliders": [("l", 3, 6, 9.5, 6), ("l", 14, 6, 17, 6), ("c", 11.8, 6, 2.2),
+                ("l", 3, 14, 6, 14), ("l", 10.5, 14, 17, 14), ("c", 8.2, 14, 2.2)],
+    "info": [("c", 10, 10, 7.5), ("d", 10, 6.6, 1.0), ("l", 10, 9.6, 10, 14)],
+    "check": [("p", [(4.5, 10.5), (8.5, 14.5), (15.5, 6)])],
+    "warning": [("p", [(10, 3), (18, 16.5), (2, 16.5), (10, 3)]), ("l", 10, 8, 10, 12),
+                ("d", 10, 14.3, 0.9)],
+    "chevron_down": [("p", [(5.5, 8), (10, 12.5), (14.5, 8)])],
+    "copy": [("r", 7, 7, 16.5, 16.5, 2), ("p", [(13, 4.5), (13, 3.5), (3.5, 3.5), (3.5, 13), (4.5, 13)])],
+    "save": [("p", [(10, 3.5), (10, 12.5)]), ("p", [(6.5, 9.5), (10, 13), (13.5, 9.5)]),
+             ("p", [(3.5, 13), (3.5, 16.5), (16.5, 16.5), (16.5, 13)])],
+    "trash": [("l", 4, 6, 16, 6), ("p", [(8, 6), (8, 3.5), (12, 3.5), (12, 6)]),
+              ("p", [(5.5, 6), (6.5, 16.5), (13.5, 16.5), (14.5, 6)])],
+    "refresh": [("p", [(16, 10), (15.2, 13.2), (12.9, 15.5), (10, 16.3), (7, 15.5), (4.8, 13.2),
+                       (4, 10), (4.8, 6.8), (7, 4.5), (10, 3.7), (12.9, 4.5), (15, 6.5)]),
+                ("p", [(15.5, 3), (15.2, 6.7), (11.6, 6.4)])],
+    "external": [("p", [(8.5, 5), (4, 5), (4, 16), (15, 16), (15, 11.5)]),
+                 ("l", 9.5, 10.5, 16.5, 3.5), ("p", [(11.5, 3.5), (16.5, 3.5), (16.5, 8.5)])],
+    "usb": [("l", 10, 3, 10, 14), ("p", [(7.5, 5.5), (10, 3), (12.5, 5.5)]), ("d", 10, 16, 1.6),
+            ("p", [(10, 11), (6, 9), (6, 7)]), ("p", [(10, 12.5), (14, 10.5), (14, 8.5)])],
+    "bluetooth": [("p", [(5.5, 6.5), (14, 13.5), (10, 17), (10, 3), (14, 6.5), (5.5, 13.5)])],
+    "play": [("p", [(6.5, 4), (15.5, 10), (6.5, 16), (6.5, 4)])],
+    "stop": [("r", 5, 5, 15, 15, 2)],
+}
+
+
+def draw_icon(name, size, color, stroke=1.6):
+    """Rasterise ICONS[name] into a size x size Raster."""
+    k = size / 20.0
+    w = max(1.0, stroke * k)
+    ras = Raster(size, size)
+    for prim in ICONS[name]:
+        kind = prim[0]
+        if kind == "l":
+            ras.line(prim[1] * k, prim[2] * k, prim[3] * k, prim[4] * k, w, color)
+        elif kind == "p":
+            ras.polyline([(x * k, y * k) for x, y in prim[1]], w, color)
+        elif kind == "c":
+            ras.circle_outline(prim[1] * k, prim[2] * k, prim[3] * k + w / 2.0, w, color)
+        elif kind == "d":
+            ras.circle(prim[1] * k, prim[2] * k, prim[3] * k * 1.15, color)
+        elif kind == "r":
+            ras.round_rect_outline(prim[1] * k - w / 2.0, prim[2] * k - w / 2.0,
+                                   prim[3] * k + w / 2.0, prim[4] * k + w / 2.0,
+                                   prim[5] * k + w / 2.0, w, color)
+    return ras
+
+
+# ---------------------------------------------------------------------------
+# Fonts
+# ---------------------------------------------------------------------------
+_UI_FONTS = ("Segoe UI", "Inter", "Helvetica Neue", "DejaVu Sans")
+_UI_BOLD_FONTS = ("Segoe UI Semibold", "Inter SemiBold", "Inter", "DejaVu Sans")
+_MONO_FONTS = ("Cascadia Mono", "Consolas", "JetBrains Mono", "DejaVu Sans Mono", "Courier New")
+
+# kind -> (design pixel size, bold?)
+_FONT_KINDS = {
+    "title": (22, True), "heading": (15, True), "subheading": (13, True),
+    "body": (13, False), "bold": (13, True), "small": (12, False), "tiny": (11, False),
+    "caps": (10, True), "big": (20, True), "huge": (26, True), "mono": (12, False),
+    "button": (13, True), "nav": (13, False),
+}
+
+
+def _pick(families, wanted):
+    lowered = {f.lower(): f for f in families}
+    for name in wanted:
+        if name.lower() in lowered:
+            return lowered[name.lower()]
+    return wanted[-1]
+
+
+# ---------------------------------------------------------------------------
+# The theme
+# ---------------------------------------------------------------------------
+def get_theme(root, mode, scale):
+    """The Theme for (mode, scale), built once per Tk root, and made current."""
+    cache = root.__dict__.setdefault("_s2pro_themes", {})   # dies with the root
+    key = (mode, round(scale, 3))
+    theme = cache.get(key)
+    if theme is None:
+        theme = cache[key] = Theme(root, mode, scale)
+    theme.use()
+    return theme
+
+
+def forget(root):
+    """Drop the themes cached for a root that is about to be destroyed."""
+    root.__dict__.pop("_s2pro_themes", None)
+
+
+class Theme:
+    SURFACES = ("bg", "card", "side", "inset")
+    SOFT = ("accent_soft", "warning_soft", "danger_soft", "success_soft")
+
+    # button kind -> (image prefix, text colour, disabled text colour, font, padding)
+    BUTTONS = {
+        "Plain": ("btn", "text", "faint", "button", (14, 7)),
+        "Accent": ("accent", "on_accent", "on_accent_dim", "button", (14, 7)),
+        "Danger": ("danger", "on_accent", "on_accent_dim", "button", (14, 7)),
+        "Ghost": ("ghost", "muted", "faint", "small", (10, 6)),
+        "Hero": ("accent", "on_accent", "on_accent_dim", "button", (22, 11)),
+        "HeroStop": ("btn", "text", "faint", "button", (22, 11)),
+    }
+    # the colour inside a button in each state (None = whatever it sits on); icons
+    # placed on a button are flattened onto these
+    BUTTON_FILLS = {
+        "btn": ("control", "control_hover", "control_press", "control_disabled"),
+        "accent": ("accent", "accent_hover", "accent_press", "accent_disabled"),
+        "danger": ("danger", "danger_hover", "danger_press", "accent_disabled"),
+        "ghost": (None, "control_hover", "control_press", None),
+    }
+    # which surfaces each button kind is used on
+    BUTTON_SURFACES = {
+        "Plain": ("card", "bg"), "Accent": ("card",) + SOFT, "Danger": ("card",),
+        "Ghost": ("card",) + SOFT, "Hero": ("card",), "HeroStop": ("card",),
+    }
+
+    def __init__(self, root, mode, scale=1.0):
+        import tkinter as tk
+        from tkinter import font as tkfont
+        from tkinter import ttk
+        self._tk, self._ttk = tk, ttk
+        self.root = root
+        self.mode = mode if mode in PALETTES else "dark"
+        c = self.c = dict(PALETTES[self.mode])
+        c["control_disabled"] = mix(c["control"], c["card"], 0.5)
+        c["accent_disabled"] = mix(c["accent"], c["card"], 0.6)
+        c["danger_hover"] = mix(c["danger"], "#ffffff", 0.12)
+        c["danger_press"] = mix(c["danger"], "#000000", 0.12)
+        c["on_accent_dim"] = mix(c["on_accent"], c["accent"], 0.4)
+        c["tester_body"] = mix(c["card"], c["inset"], 0.6)
+        self.s = max(0.75, float(scale))
+        self.ras = {}             # name -> Raster (the source shapes)
+        self._photos = {}         # (name, backdrop colour or None) -> PhotoImage
+        self.name = f"s2pro-{self.mode}-{round(self.s * 100)}"
+
+        families = tkfont.families(root)
+        self._ui = _pick(families, _UI_FONTS)
+        self._ui_bold = _pick(families, _UI_BOLD_FONTS)
+        self._bold_is_family = "semi" in self._ui_bold.lower()
+        self._mono = _pick(families, _MONO_FONTS)
+
+        self._build_shapes()
+        self._build_styles()
+
+    # -- helpers --------------------------------------------------------------
+    def px(self, n):
+        """Design pixels -> device pixels."""
+        return int(round(n * self.s))
+
+    def font(self, kind="body"):
+        size, bold = _FONT_KINDS[kind]
+        px = -max(8, int(round(size * self.s)))
+        if kind == "mono":
+            return (self._mono, px)
+        if bold:
+            return (self._ui_bold, px) if self._bold_is_family else (self._ui_bold, px, "bold")
+        return (self._ui, px)
+
+    def use(self):
+        style = self._ttk.Style(self.root)
+        style.theme_use(self.name)
+        c = self.c
+        # classic-widget defaults + the combobox drop-down list
+        self.root.configure(background=c["bg"])
+        for opt, val in (("*TCombobox*Listbox.background", c["card"]),
+                         ("*TCombobox*Listbox.foreground", c["text"]),
+                         ("*TCombobox*Listbox.selectBackground", c["accent"]),
+                         ("*TCombobox*Listbox.selectForeground", c["on_accent"]),
+                         ("*TCombobox*Listbox.font", self.font("body")),
+                         ("*TCombobox*Listbox.borderWidth", 0),
+                         ("*TCombobox*Listbox.highlightThickness", 0)):
+            self.root.option_add(opt, val, 80)
+
+    def on(self, name, backdrop):
+        """The shape `name` as an opaque image flattened onto `backdrop` (a palette key
+        or a hex colour). Cached, so asking again is free."""
+        color = self.c.get(backdrop, backdrop)
+        key = (name, color)
+        photo = self._photos.get(key)
+        if photo is None:
+            photo = self._photos[key] = self._tk.PhotoImage(
+                master=self.root, data=base64.b64encode(self.ras[name].png(color)))
+        return photo
+
+    def alpha(self, name):
+        """The shape with its soft edges kept (for the few things that move over others)."""
+        key = (name, None)
+        photo = self._photos.get(key)
+        if photo is None:
+            photo = self._photos[key] = self._tk.PhotoImage(
+                master=self.root, data=base64.b64encode(self.ras[name].png()))
+        return photo
+
+    def button_icon(self, icon, kind="Plain", surface="card"):
+        """An image spec for an icon on a button: one flattened image per button state."""
+        prefix = self.BUTTONS[kind][0]
+        normal, hover, press, disabled = (f or surface for f in self.BUTTON_FILLS[prefix])
+        base = icon
+        for suffix in ("_text", "_on", "_accent"):
+            if base.endswith(suffix):
+                base = base[:-len(suffix)]
+        dim = base + "_dim"
+        return (self.on(icon, normal), "disabled", self.on(dim, disabled),
+                "pressed", self.on(icon, press), "active", self.on(icon, hover))
+
+    def nav_icon(self, icon):
+        """Sidebar icon: muted normally, accent when its page is selected."""
+        return (self.on(f"i_{icon}", "side"), "selected", self.on(f"i_{icon}_accent", "nav_sel"),
+                "active", self.on(f"i_{icon}_text", "nav_hover"))
+
+    # -- shapes ---------------------------------------------------------------
+    def _box(self, key, fill, border=None, radius=8, alpha=1.0, size=None):
+        """A stretchable (9-slice) rounded box."""
+        r = self.px(radius)
+        n = size or (2 * r + self.px(6))
+        ras = Raster(n, n)
+        bw = max(1, self.px(1))
+        if border and fill:
+            ras.round_rect(0, 0, n, n, r, border, alpha)
+            ras.round_rect(bw, bw, n - bw, n - bw, max(0, r - bw), fill, alpha)
+        elif border:
+            ras.round_rect_outline(0, 0, n, n, r, bw, border, alpha)
+        elif fill:
+            ras.round_rect(0, 0, n, n, r, fill, alpha)
+        self.ras[key] = ras
+        return ras
+
+    def _build_shapes(self):
+        c, px, ras = self.c, self.px, self.ras
+
+        # cards and banners
+        self._box("card", c["card"], c["card_border"], 12)
+        self._box("inset", c["inset"], c["inset_border"], 9)
+        for kind, tint in (("info", "accent"), ("warning", "warning"), ("danger", "danger"),
+                           ("success", "success")):
+            soft = c[f"{'accent' if kind == 'info' else kind}_soft"]
+            self._box(f"banner_{kind}", soft, mix(soft, c[tint], 0.35), 10)
+
+        # buttons
+        border = c["control_border"]
+        self._box("btn", c["control"], border, 8)
+        self._box("btn_hover", c["control_hover"], border, 8)
+        self._box("btn_press", c["control_press"], border, 8)
+        self._box("btn_disabled", c["control_disabled"], mix(border, c["card"], 0.5), 8)
+        for name in ("accent", "danger"):
+            self._box(name, c[name], None, 8)
+            self._box(f"{name}_hover", c[f"{name}_hover"], None, 8)
+            self._box(f"{name}_press", c[f"{name}_press"], None, 8)
+        self._box("accent_disabled", c["accent_disabled"], None, 8)
+        self._box("danger_disabled", c["accent_disabled"], None, 8)
+        self._box("ghost", None, None, 8)
+        self._box("ghost_hover", c["control_hover"], None, 8)
+        self._box("ghost_press", c["control_press"], None, 8)
+        self._box("ghost_disabled", None, None, 8)
+
+        # segmented control + navigation
+        self._box("seg_track", c["inset"], c["inset_border"], 10)
+        self._box("seg", None, None, 7)
+        self._box("seg_hover", mix(c["inset"], c["control_hover"], 0.7), None, 7)
+        self._box("seg_sel", c["accent"], None, 7)
+        n = px(8) * 2 + px(22)          # all three nav images share one size (9-slice)
+        self._box("nav", None, None, 8, size=n)
+        self._box("nav_hover", c["nav_hover"], None, 8, size=n)
+        sel = Raster(n, n).round_rect(0, 0, n, n, px(8), c["nav_sel"])
+        if self.mode == "light":
+            sel = Raster(n, n).round_rect(0, 0, n, n, px(8), c["card_border"])
+            sel.round_rect(px(1), px(1), n - px(1), n - px(1), px(7), c["nav_sel"])
+        sel.round_rect(0, px(9), px(3), n - px(9), px(1.5), c["accent"])
+        ras["nav_sel"] = sel
+
+        # combobox field
+        self._box("field", c["control"], border, 7)
+        self._box("field_hover", c["control_hover"], border, 7)
+        self._box("field_focus", c["control"], c["accent"], 7)
+
+        # toggle switch (track 40x22, knob 16)
+        w, h = px(40), px(22)
+        for key, track, knob in (
+                ("switch_off", c["switch_off"], c["knob_off"]),
+                ("switch_off_hover", mix(c["switch_off"], c["text"], 0.10), c["knob_off"]),
+                ("switch_on", c["accent"], "#ffffff"),
+                ("switch_on_hover", c["accent_hover"], "#ffffff"),
+                ("switch_disabled", mix(c["switch_off"], c["card"], 0.5),
+                 mix(c["knob_off"], c["card"], 0.5))):
+            shape = Raster(w, h).round_rect(0, 0, w, h, h / 2.0, track)
+            kx = (w - h / 2.0) if "_on" in key else h / 2.0
+            shape.circle(kx, h / 2.0, h / 2.0 - px(3), knob)
+            ras[key] = shape
+
+        # slider (dead zone)
+        tw, th = px(16), px(4)
+        ras["trough"] = Raster(tw, th).round_rect(0, 0, tw, th, th / 2.0, c["switch_off"])
+        k = px(18)
+        for key, ring in (("slider", c["accent"]), ("slider_hover", c["accent_hover"]),
+                          ("slider_press", c["accent_press"])):
+            shape = Raster(k, k).circle(k / 2.0, k / 2.0, k / 2.0, ring)
+            shape.circle(k / 2.0, k / 2.0, k / 2.0 - px(4.5), "#ffffff")
+            ras[key] = shape
+
+        # scrollbar thumb (vertical pill)
+        sw, sh = px(8), px(24)
+        for key, col in (("thumb", c["scroll"]), ("thumb_hover", c["scroll_hover"])):
+            ras[key] = Raster(sw, sh).round_rect(px(1), 0, sw - px(1), sh, px(3), col)
+
+        # status dots and the big status orb
+        d = px(10)
+        for key, col in (("dot_gray", c["faint"]), ("dot_green", c["success"]),
+                         ("dot_amber", c["warning"]), ("dot_red", c["danger"]),
+                         ("dot_blue", c["accent"])):
+            n = d + px(6)
+            shape = Raster(n, n).circle(n / 2.0, n / 2.0, d / 2.0 + px(3), col, 0.22)
+            ras[key] = shape.circle(n / 2.0, n / 2.0, d / 2.0, col)
+        big = px(44)
+        for key, col in (("orb_gray", c["faint"]), ("orb_green", c["success"]),
+                         ("orb_amber", c["warning"])):
+            shape = Raster(big, big).circle(big / 2.0, big / 2.0, big / 2.0, col, 0.16)
+            shape.circle(big / 2.0, big / 2.0, big / 2.0 - px(8), col, 0.30)
+            ras[key] = shape.circle(big / 2.0, big / 2.0, px(7), col)
+
+        # icons, in the colours they are used in
+        size = px(20)
+        dim = mix(c["faint"], c["card"], 0.35)
+        for name in ICONS:
+            ras[f"i_{name}"] = draw_icon(name, size, c["muted"])
+            ras[f"i_{name}_text"] = draw_icon(name, size, c["text"])
+            ras[f"i_{name}_accent"] = draw_icon(name, size, c["accent"])
+            ras[f"i_{name}_dim"] = draw_icon(name, size, dim)
+        for name in ("play", "stop", "refresh", "check"):
+            ras[f"i_{name}_on"] = draw_icon(name, size, c["on_accent"], 1.9)
+        ras["i_warning_amber"] = draw_icon("warning", size, c["warning"], 1.8)
+        ras["i_warning_red"] = draw_icon("warning", size, c["danger"], 1.8)
+        ras["i_check_green"] = draw_icon("check", size, c["success"], 1.8)
+        ras["i_chevron"] = draw_icon("chevron_down", px(14), c["muted"], 2.0)
+
+        # app logo: an accent tile with a white gamepad
+        for key, tile, radius, glyph, stroke in (("logo", 36, 10, 24, 1.7),
+                                                 ("logo_big", 64, 18, 44, 1.6)):
+            n = px(tile)
+            shape = Raster(n, n).round_rect(0, 0, n, n, px(radius), c["accent"])
+            shape.round_rect(0, 0, n, n / 2.0, px(radius), "#ffffff", 0.08)
+            icon = draw_icon("gamepad", px(glyph), "#ffffff", stroke)
+            ras[key] = shape.stamp(icon, (n - icon.w) // 2, (n - icon.h) // 2)
+
+        # controller tester pieces
+        off_fill, off_border = c["control"], c["control_border"]
+        bw = max(1, px(1.5))
+        for key, size_, radius in (("t_round", 34, 17), ("t_small", 24, 12), ("t_dpad", 26, 6)):
+            n, r = px(size_), px(radius)
+            shape = Raster(n, n).round_rect(0, 0, n, n, r, off_border)
+            ras[key] = shape.round_rect(bw, bw, n - bw, n - bw, max(0, r - bw), off_fill)
+            ras[key + "_on"] = Raster(n, n).round_rect(0, 0, n, n, r, c["accent"])
+        w, h = px(84), px(22)
+        shape = Raster(w, h).round_rect(0, 0, w, h, px(8), off_border)
+        ras["t_bar"] = shape.round_rect(bw, bw, w - bw, h - bw, px(8) - bw, off_fill)
+        ras["t_bar_on"] = Raster(w, h).round_rect(0, 0, w, h, px(8), c["accent"])
+        n = px(92)
+        shape = Raster(n, n).circle(n / 2.0, n / 2.0, n / 2.0, off_border)
+        ras["t_ring"] = shape.circle(n / 2.0, n / 2.0, n / 2.0 - bw, c["inset"])
+        # controller body: four corner pieces (the straight parts are plain canvas items)
+        r = px(56)
+        body, edge = c["tester_body"], c["card_border"]
+        for key, (ox, oy) in (("t_body_nw", (0, 0)), ("t_body_ne", (-r, 0)),
+                              ("t_body_sw", (0, -r)), ("t_body_se", (-r, -r))):
+            shape = Raster(r, r).round_rect(ox, oy, ox + 2 * r, oy + 2 * r, r, edge)
+            ras[key] = shape.round_rect(ox + bw, oy + bw, ox + 2 * r - bw, oy + 2 * r - bw,
+                                        r - bw, body)
+        n = px(38)
+        ras["t_stick"] = Raster(n, n).circle(n / 2.0, n / 2.0, n / 2.0, c["muted"])
+        ras["t_stick_on"] = Raster(n, n).circle(n / 2.0, n / 2.0, n / 2.0, c["accent"])
+
+    # -- ttk styles -----------------------------------------------------------
+    def _build_styles(self):
+        style = self._ttk.Style(self.root)
+        if self.name in style.theme_names():
+            return
+        style.theme_create(self.name, parent="clam")
+        previous = style.theme_use()
+        style.theme_use(self.name)
+        try:
+            self._define_styles(style)
+        finally:
+            try:
+                style.theme_use(previous)
+            except Exception:
+                pass
+
+    def _slice(self, name, wanted):
+        """A 9-slice border that always leaves a stretchable middle in the image."""
+        ras = self.ras[name]
+        limit = (min(ras.w, ras.h) - 2) // 2
+        if isinstance(wanted, tuple):
+            left, top, right, bottom = wanted
+            return (min(left, (ras.w - 2) // 2), min(top, (ras.h - 2) // 2),
+                    min(right, (ras.w - 2) // 2), min(bottom, (ras.h - 2) // 2))
+        return max(0, min(wanted, limit))
+
+    def _define_styles(self, style):
+        c, px, on = self.c, self.px, self.on
+        el = style.element_create
+
+        style.configure(".", background=c["bg"], foreground=c["text"], font=self.font("body"),
+                        borderwidth=0, focuscolor=c["accent"], troughcolor=c["inset"],
+                        selectbackground=c["accent"], selectforeground=c["on_accent"],
+                        insertcolor=c["text"], fieldbackground=c["control"])
+
+        # frames ---------------------------------------------------------------
+        for surf in self.SURFACES:
+            style.configure(f"{surf}.TFrame", background=c[surf])
+        style.configure("TFrame", background=c["bg"])
+
+        def panel(name, shape, backdrop, border):
+            el(f"{name}.bg", "image", on(shape, backdrop), border=self._slice(shape, px(border)),
+               padding=0, sticky="nsew")
+            style.layout(f"{name}.TFrame", [(f"{name}.bg", {"sticky": "nsew"})])
+            style.configure(f"{name}.TFrame", background=c[backdrop])
+
+        panel("Card", "card", "bg", 13)
+        panel("Inset", "inset", "card", 10)
+        panel("SegTrack", "seg_track", "card", 11)
+        for kind in ("info", "warning", "danger", "success"):
+            panel(f"Banner{kind}", f"banner_{kind}", "bg", 11)
+
+        # buttons: one set of images per (kind, surface it sits on) ------------
+        for kind, (prefix, fg, fg_off, font, pad) in self.BUTTONS.items():
+            for surf in self.BUTTON_SURFACES[kind]:
+                name = f"{surf}.{kind}"
+                el(f"{name}.bg", "image", on(prefix, surf),
+                   ("disabled", on(f"{prefix}_disabled", surf)),
+                   ("pressed", on(f"{prefix}_press", surf)),
+                   ("active", on(f"{prefix}_hover", surf)),
+                   border=self._slice(prefix, px(9)), padding=0, sticky="nsew")
+                style.layout(f"{name}.TButton", [
+                    (f"{name}.bg", {"sticky": "nsew", "children": [
+                        ("Button.padding", {"sticky": "nsew", "children": [
+                            ("Button.label", {"sticky": "nsew"})]})]})])
+                style.configure(f"{name}.TButton", foreground=c[fg], font=self.font(font),
+                                padding=(px(pad[0]), px(pad[1])), anchor="center",
+                                background=c[surf])
+                style.map(f"{name}.TButton", foreground=[("disabled", c[fg_off])])
+        style.layout("TButton", style.layout("card.Plain.TButton"))
+        style.configure("TButton", foreground=c["text"], font=self.font("button"),
+                        padding=(px(14), px(7)), anchor="center", background=c["card"])
+
+        # toggle switch (always on a card) -------------------------------------
+        el("Switch.indicator", "image", on("switch_off", "card"),
+           ("disabled", on("switch_disabled", "card")),
+           ("selected", "active", on("switch_on_hover", "card")),
+           ("selected", on("switch_on", "card")),
+           ("active", on("switch_off_hover", "card")), sticky="")
+        style.layout("Switch.TCheckbutton", [
+            ("Checkbutton.padding", {"sticky": "nsew", "children": [
+                ("Switch.indicator", {"side": "right", "sticky": ""}),
+                ("Checkbutton.label", {"side": "left", "sticky": "w"})]})])
+        style.configure("Switch.TCheckbutton", background=c["card"], foreground=c["text"],
+                        font=self.font("body"), padding=0)
+
+        # segmented control (inside a SegTrack) --------------------------------
+        el("Seg.bg", "image", on("seg", "inset"),
+           ("selected", on("seg_sel", "inset")), ("active", on("seg_hover", "inset")),
+           border=self._slice("seg", px(8)), padding=0, sticky="nsew")
+        style.layout("Seg.TRadiobutton", [
+            ("Seg.bg", {"sticky": "nsew", "children": [
+                ("Radiobutton.padding", {"sticky": "nsew", "children": [
+                    ("Radiobutton.label", {"sticky": ""})]})]})])
+        style.configure("Seg.TRadiobutton", background=c["inset"], foreground=c["muted"],
+                        font=self.font("bold"), padding=(px(14), px(6)), anchor="center")
+        style.map("Seg.TRadiobutton",
+                  foreground=[("selected", c["on_accent"]), ("active", c["text"])])
+
+        # sidebar navigation ---------------------------------------------------
+        el("Nav.bg", "image", on("nav", "side"),
+           ("selected", on("nav_sel", "side")), ("active", on("nav_hover", "side")),
+           border=self._slice("nav", (px(10), px(12), px(10), px(12))), padding=0, sticky="nsew")
+        style.layout("Nav.TRadiobutton", [
+            ("Nav.bg", {"sticky": "nsew", "children": [
+                ("Radiobutton.padding", {"sticky": "nsew", "children": [
+                    ("Radiobutton.label", {"sticky": "w"})]})]})])
+        style.configure("Nav.TRadiobutton", background=c["side"], foreground=c["muted"],
+                        font=self.font("nav"), padding=(px(12), px(9)), anchor="w")
+        style.map("Nav.TRadiobutton",
+                  foreground=[("selected", c["text"]), ("active", c["text"])],
+                  font=[("selected", self.font("bold"))])
+
+        # combobox (always on a card) ------------------------------------------
+        el("Field.bg", "image", on("field", "card"),
+           ("focus", on("field_focus", "card")), ("active", on("field_hover", "card")),
+           border=self._slice("field", px(8)), padding=0, sticky="nsew")
+        el("Field.arrow", "image", on("i_chevron", "control"),
+           ("focus", on("i_chevron", "control")), ("active", on("i_chevron", "control_hover")),
+           sticky="")
+        style.layout("TCombobox", [
+            ("Field.bg", {"sticky": "nsew", "children": [
+                ("Field.arrow", {"side": "right", "sticky": ""}),
+                ("Combobox.padding", {"sticky": "nsew", "children": [
+                    ("Combobox.textarea", {"sticky": "nsew"})]})]})])
+        style.configure("TCombobox", background=c["card"], foreground=c["text"],
+                        fieldbackground=c["control"], selectbackground=c["control"],
+                        selectforeground=c["text"], padding=(px(9), px(5), px(8), px(5)),
+                        arrowsize=px(14))
+        style.map("TCombobox",
+                  fieldbackground=[("readonly", "focus", c["control"]),
+                                   ("readonly", "active", c["control_hover"]),
+                                   ("readonly", c["control"])],
+                  selectbackground=[("readonly", "focus", c["control"]),
+                                    ("readonly", "active", c["control_hover"]),
+                                    ("readonly", c["control"])],
+                  selectforeground=[("readonly", c["text"])],
+                  foreground=[("disabled", c["faint"])])
+
+        # slider (always on a card) --------------------------------------------
+        el("Slider.trough", "image", on("trough", "card"),
+           border=self._slice("trough", (px(6), 0, px(6), 0)), padding=0, sticky="ew")
+        el("Slider.slider", "image", on("slider", "card"),
+           ("pressed", on("slider_press", "card")), ("active", on("slider_hover", "card")),
+           sticky="")
+        style.layout("Horizontal.TScale", [
+            ("Slider.trough", {"sticky": "ew", "children": [
+                ("Slider.slider", {"side": "left", "sticky": ""})]})])
+        style.configure("Horizontal.TScale", background=c["card"])
+
+        # scrollbars: a pill on an invisible trough ----------------------------
+        for surf in ("bg", "inset"):
+            el(f"{surf}Pill.thumb", "image", on("thumb", surf),
+               ("active", on("thumb_hover", surf)), ("pressed", on("thumb_hover", surf)),
+               border=self._slice("thumb", (0, px(5), 0, px(5))), padding=0, sticky="ns")
+            name = f"{surf}.Vertical.TScrollbar"
+            style.layout(name, [
+                ("Scrollbar.trough", {"sticky": "ns", "children": [
+                    (f"{surf}Pill.thumb", {"expand": "1", "sticky": "ns"})]})])
+            # every colour the trough could draw with is the surface colour
+            style.configure(name, background=c[surf], troughcolor=c[surf], bordercolor=c[surf],
+                            lightcolor=c[surf], darkcolor=c[surf], borderwidth=0, relief="flat",
+                            arrowsize=0, gripcount=0)
+        style.layout("Vertical.TScrollbar", style.layout("bg.Vertical.TScrollbar"))
+        style.configure("Vertical.TScrollbar", background=c["bg"], troughcolor=c["bg"],
+                        bordercolor=c["bg"], lightcolor=c["bg"], darkcolor=c["bg"],
+                        borderwidth=0, relief="flat", arrowsize=0, gripcount=0)
+
+        # separators -----------------------------------------------------------
+        style.configure("TSeparator", background=c["card_border"])

@@ -61,6 +61,21 @@ and its sdist runs an interactive driver installer, so we bundle just its
 | `haptics.py`        | **rumble** out — HID output report `0x02`, safe captured haptic payloads |
 | `vendor/`           | bundled `ViGEmClient.dll` (+ x86 fallback) and the fetch script |
 
+**Control panel (the app people see):**
+
+| File | Purpose |
+|---|---|
+| `gui.py`            | the window: pages, bridge process, tray, settings, updates |
+| `theme.py`          | the look: palettes, a tiny anti-aliased rasteriser, and the ttk styles built from it |
+| `widgets.py`        | cards, switches, segmented controls, scrolling pages, the tester drawing |
+| `tray.py`           | pure-ctypes system tray icon, notifications, single-instance check |
+| `remap.py`          | button remapping: targets, presets, validation (no Windows calls; unit-tested) |
+| `settings.py`       | load/save `%APPDATA%\Switch2ProBridge\settings.json` |
+| `status.py`         | turns the bridge's output into "connected / disconnected / slot / problem" events |
+| `updates.py`        | asks GitHub for the newest release and compares versions |
+| `autostart.py`      | the Startup-folder shortcut (app in the tray, or the bare bridge) |
+| `version.py`        | the one place the version number and app names live |
+
 ## Run
 
 ```powershell

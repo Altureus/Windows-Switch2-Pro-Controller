@@ -1,0 +1,82 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  windows:
+    name: Test and build (Windows)
+    runs-on: windows-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Unit tests
+        run: python -m unittest discover -s tests -v
+
+      - name: Open every page of the control panel
+        run: python procon2/gui.py --selftest
+
+      - name: Build Switch2ProBridge.exe
+        shell: cmd
+        run: build_exe.bat
+
+      - name: Open every page in the built exe
+        timeout-minutes: 3
+        shell: pwsh
+        run: |
+          $p = Start-Process -FilePath dist\Switch2ProBridge.exe -ArgumentList "--selftest" `
+                 -RedirectStandardOutput selftest.txt -Wait -PassThru -NoNewWindow
+          Get-Content selftest.txt
+          if ($p.ExitCode -ne 0) { throw "exe selftest failed with exit code $($p.ExitCode)" }
+          if (-not (Select-String -Path selftest.txt -Pattern "gui selftest OK" -Quiet)) {
+            throw "exe selftest did not report OK"
+          }
+
+      - name: Build the installer
+        shell: pwsh
+        run: |
+          $iscc = (Get-Command iscc -ErrorAction SilentlyContinue).Source
+          if (-not $iscc) { $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe" }
+          if (-not (Test-Path $iscc)) {
+            choco install innosetup --no-progress -y
+            $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
+          }
+          $version = python -c "import sys; sys.path.insert(0, 'procon2'); import version; print(version.__version__)"
+          & $iscc "/DAppVersion=$version" installer\Switch2ProBridge.iss
+          if ($LASTEXITCODE -ne 0) { throw "Inno Setup failed" }
+
+      - name: Put the portable build together
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force portable\drivers | Out-Null
+          Copy-Item dist\Switch2ProBridge.exe portable\
+          Copy-Item drivers\* portable\drivers\
+          Copy-Item LICENSE portable\LICENSE.txt
+          Copy-Item THIRD_PARTY_NOTICES.md portable\
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Switch2ProBridge-portable
+          path: portable/
+          if-no-files-found: error
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Switch2ProBridge-setup
+          path: dist/Switch2ProBridge-Setup-*.exe
+          if-no-files-found: error

@@ -77,7 +77,7 @@ async def _rumble_pump(client, pad):
     was_active = False
     try:
         while True:
-            large, small = pad.rumble
+            large, small = pad.rumble if bridge.RUMBLE else (0, 0)
             active = bool(large or small)
             if active or was_active:
                 try:
@@ -103,7 +103,9 @@ def make_feeder(pad, counter):
     B2X = bridge.BUTTON_TO_XUSB
     cal = mapping.STICK_CAL
     norm = mapping._norm
-    zl, zr = SB["ZL"], SB["ZR"]
+    # buttons the user's mapping sends to the analog triggers (default: ZL / ZR)
+    zl = sum(SB[n] for n in bridge.TRIGGERS_LEFT if n in SB)
+    zr = sum(SB[n] for n in bridge.TRIGGERS_RIGHT if n in SB)
 
     def on_input(_sender, data):
         if len(data) < 16:
