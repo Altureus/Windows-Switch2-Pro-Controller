@@ -41,12 +41,14 @@ import autostart  # noqa: E402
 import remap  # noqa: E402
 import settings as settings_store  # noqa: E402
 import theme as theming  # noqa: E402
+import livestate  # noqa: E402
 import tray  # noqa: E402
 import updates  # noqa: E402
 from status import BridgeStatus  # noqa: E402
 from version import (APP_NAME, APP_SHORT, HOMEPAGE, ISSUES, RELEASES,  # noqa: E402
                      WINDOW_TITLE, __version__)
-from widgets import UI, ScrollPage, TesterView  # noqa: E402
+from tester import TesterView, describe_output  # noqa: E402
+from widgets import UI, ScrollPage  # noqa: E402
 
 LAUNCH = os.path.join(HERE, "launch.py")
 _CREATE_NO_WINDOW = 0x08000000
@@ -243,6 +245,9 @@ class App:
         self.driver = driver_installed()
         self.read_pad = None              # slot -> XInput state; made on first use
         self._pad_reader_tried = False
+        self.live = None                  # livestate.Reader: what the controller is doing
+        self._live_tried = False
+        self._tester_output = None
         self._events = queue.Queue()      # worker threads / tray -> Tk thread
         self._closing = False
         self._stopping = False
@@ -593,8 +598,8 @@ class App:
         ui, px, w = self.ui, self.theme.px, self.w
         page = ScrollPage(parent, self.theme)
         body = page.body
-        self._page_header(body, "Tester", "See exactly what games receive from the virtual "
-                                          "Xbox 360 controller.")
+        self._page_header(body, "Tester", "Press buttons and move the sticks to check "
+                                          "your controller.")
         card = ui.card(body, 20)
         card.pack(fill="x")
         head = ui.frame(card)
@@ -605,9 +610,12 @@ class App:
         w.tester_status.pack(side="left")
         w.tester = TesterView(card, self.theme)
         w.tester.pack(pady=(px(14), px(6)))
-        ui.label(card, "Press buttons and move the sticks. This shows the output after your "
-                       "mapping and dead zone are applied.", "small", "muted",
-                 wraplength=px(600)).pack(anchor="w", pady=(px(6), 0))
+        w.tester_output = ui.label(card, "", "bold")
+        w.tester_output.pack(anchor="w", pady=(px(6), 0))
+        self._tester_output = None
+        ui.label(card, "The picture lights up the button you press. \u201cSent to games\u201d is "
+                       "what comes out after your button mapping and dead zone.", "small",
+                 "muted", wraplength=px(600)).pack(anchor="w", pady=(px(4), 0))
         return page
 
     # ---- Log -------------------------------------------------------------
@@ -976,7 +984,25 @@ class App:
             cmd.append("--debug")
         if self.settings_file:
             cmd += ["--config", self.settings_file]
+        live = self._live_reader()
+        if live:
+            cmd += ["--live-state", live.path]
         return cmd
+
+    def _live_reader(self):
+        """The shared file the bridge reports the controller's buttons and sticks in
+        (see livestate.py), made on first use. None if it can't be set up: the Tester
+        then stays at rest, and everything else works as before."""
+        if self.live is None and not self._live_tried:
+            self._live_tried = True
+            folder = (os.path.dirname(os.path.abspath(self.settings_file))
+                      if self.settings_file else settings_store.app_dir())
+            try:
+                self.live = livestate.Reader(os.path.join(folder, livestate.FILE_NAME))
+            except Exception as e:
+                self._log(f"The Tester can't show the controller ({type(e).__name__}: {e}).",
+                          "warn")
+        return self.live
 
     def start(self):
         if self.running() or self._closing:
@@ -1363,17 +1389,28 @@ class App:
         view = getattr(self.w, "tester", None)
         if view is None or self._closing or self.page.get() != "tester":
             return
-        state = None
-        if self.running() and self.status.slot is not None:
-            if self.read_pad is None and not self._pad_reader_tried:
-                self._pad_reader_tried = True
-                self.read_pad = _make_pad_reader()
-            if self.read_pad:
+        state = sent = None               # the controller itself / the virtual pad
+        if self.running():
+            if self.live:
                 try:
-                    state = self.read_pad(self.status.slot)
+                    state = self.live.read()
                 except Exception:
                     state = None
+            if self.status.slot is not None:
+                if self.read_pad is None and not self._pad_reader_tried:
+                    self._pad_reader_tried = True
+                    self.read_pad = _make_pad_reader()
+                if self.read_pad:
+                    try:
+                        sent = self.read_pad(self.status.slot)
+                    except Exception:
+                        sent = None
         view.set_state(state)
+        text = "" if sent is None else "Sent to games: " + (describe_output(sent)
+                                                            or "nothing pressed")
+        if text != self._tester_output:
+            self._tester_output = text
+            self.w.tester_output.config(text=text)
         self._tester_job = self.root.after(33, self._tick_tester)
 
     # =====================================================================
@@ -1515,6 +1552,9 @@ class App:
 
     def _destroy(self):
         self.shutdown_timers()
+        if self.live:
+            self.live.close()
+            self.live = None
         theming.forget(self.root)
         self.root.destroy()
 

@@ -71,7 +71,7 @@ Windows light/dark setting, scales with your display, and remembers its size and
 |---|---|
 | **Home** | Start/Stop, live status (connected over USB or Bluetooth, XInput slot, report rate, driver), USB / Bluetooth / Automatic, and a one-click copy of the Dolphin device name. |
 | **Mapping** | Choose which Xbox control every button drives, including the rear **GL/GR** paddles, **C** and **Capture**. Presets for *match labels* (A sends A) and *match positions* (bottom button sends A). Stick **dead zone** and a **rumble** on/off switch. |
-| **Tester** | A live picture of the virtual pad: every button, both triggers and both sticks, so you can check a mapping without opening a game. |
+| **Tester** | A live picture of the controller: the button you press lights up and the sticks move, with a line underneath naming what games are being sent, so you can check the controller and your mapping without opening a game. |
 | **Log** | Everything the bridge reports, with timestamps. Every **connect and disconnect** is marked. Copy, save to a file, or clear. |
 | **Settings** | Theme, start with Windows, start minimized, start the bridge on launch, close to tray, notifications, update check. |
 | **About** | Version, update check, licences, links to the project and issue tracker. |

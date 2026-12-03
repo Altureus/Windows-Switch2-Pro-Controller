@@ -19,7 +19,9 @@ if HAVE_TK:
     import tkinter as tk
 
     import gui
+    import livestate
     import remap
+    import tester
 
 
 class FakeTray:
@@ -480,20 +482,117 @@ class MappingTests(GuiTestBase):
         self.assertTrue(saved["rumble"])
         self.assertEqual(app.layout_var.get(), "labels")
 
-    def test_tester_shows_the_pad_state(self):
+
+class FakeLive:
+    """Stands in for livestate.Reader: hands back whatever state the test sets."""
+    path = "live-state.bin"
+
+    def __init__(self, state=None):
+        self.state = state
+        self.closed = False
+
+    def read(self):
+        return self.state
+
+    def close(self):
+        self.closed = True
+
+
+class TesterTests(GuiTestBase):
+    def running_app(self, state=None):
         app = self.make_app()
         app.proc = FakeProc()
-        app._on_line("[bridge] >>> In Dolphin, choose device  XInput/0/Gamepad  <<<")
-        app.read_pad = lambda slot: {"buttons": 0x1000, "lt": 255, "rt": 0,
-                                     "lx": 32767, "ly": 0, "rx": 0, "ry": 0}
+        app.live = FakeLive(state)
+        return app
+
+    def test_lights_the_buttons_the_controller_reports(self):
+        app = self.running_app({"buttons": frozenset({"A", "GL", "UP", "L3", "L", "CAPTURE"}),
+                                "lx": 1.0, "ly": 0.0, "rx": 0.0, "ry": -0.5})
         app.show_page("tester")
         view = app.w.tester
-        on = app.theme.on
-        self.assertEqual(view.itemcget(view._items["A"][0], "image"), str(on("t_round_on", "tester_body")))
-        self.assertEqual(view.itemcget(view._items["B"][0], "image"), str(on("t_round", "tester_body")))
-        self.assertEqual(view.itemcget(view._items["LT"][0], "image"), str(on("t_bar_on", "card")))
-        x, _y = view.coords(view._sticks["L"])
-        self.assertEqual(x, view.STICKS["L"][0] + view.STICK_TRAVEL)
+        self.assertEqual(view.lit, {"A", "GL", "UP", "L3", "L", "CAPTURE"})
+        on, shown = app.theme.on, lambda name: view.itemcget(view._items[name], "image")
+        self.assertEqual(shown("A"), str(on("t_face_on", "tester_body")))
+        self.assertEqual(shown("B"), str(on("t_face", "tester_body")))
+        self.assertEqual(shown("GL"), str(on("t_grip_on", "tester_body")))
+        self.assertEqual(shown("CAPTURE"), str(on("t_capture_on", "tester_body")))
+        self.assertEqual(shown("L"), str(on("t_bumper_l_on", "card")))
+        self.assertEqual(shown("R"), str(on("t_bumper_r", "card")))
+        self.assertEqual(shown("L3"), str(app.theme.alpha("t_stick_on")))
+        self.assertEqual(view.itemcget(view._items["UP"], "state"), "normal")
+        self.assertEqual(view.itemcget(view._items["DOWN"], "state"), "hidden")
+        # left stick fully right, right stick half way down
+        self.assertEqual(view.sticks["L3"], (tester.STICK_TRAVEL, 0.0))
+        self.assertEqual(view.sticks["R3"], (0.0, tester.STICK_TRAVEL / 2))
+        x, y = view.coords(view._items["L3"])
+        self.assertEqual((x, y), (tester.STICKS["L3"][0] + tester.STICK_TRAVEL, tester.STICKS["L3"][1]))
+
+    def test_goes_back_to_rest_when_the_controller_goes_quiet_or_the_bridge_stops(self):
+        app = self.running_app({"buttons": frozenset({"B"}), "lx": 0, "ly": 0, "rx": 0, "ry": 0})
+        app.show_page("tester")
+        view = app.w.tester
+        self.assertEqual(view.lit, {"B"})
+        app.live.state = None                       # nothing fresh from the bridge
+        app._tick_tester()
+        self.assertEqual(view.lit, frozenset())
+        app.live.state = {"buttons": frozenset({"X"}), "lx": 0, "ly": 0, "rx": 0, "ry": 0}
+        app._tick_tester()
+        self.assertEqual(view.lit, {"X"})
+        app.proc = None                             # bridge stopped: stale state is not shown
+        app._tick_tester()
+        self.assertEqual(view.lit, frozenset())
+
+    def test_a_reader_that_fails_does_not_stop_the_tester(self):
+        app = self.running_app()
+        app.live.read = mock.Mock(side_effect=OSError("gone"))
+        app.show_page("tester")
+        self.assertEqual(app.w.tester.lit, frozenset())
+        self.assertNotIn("Internal error", self.log(app))
+
+    def test_says_what_games_are_sent(self):
+        app = self.running_app()
+        app.show_page("tester")
+        self.assertEqual(app.w.tester_output.cget("text"), "")       # no virtual pad known yet
+        app._on_line("[bridge] >>> In Dolphin, choose device  XInput/0/Gamepad  <<<")
+        app._pad_reader_tried = True
+        app.read_pad = lambda slot: {"buttons": 0x1000 | 0x0200, "lt": 255, "rt": 0,
+                                     "lx": 32767, "ly": 0, "rx": 0, "ry": 0}
+        app._tick_tester()
+        self.assertEqual(app.w.tester_output.cget("text"), "Sent to games: A, RB, LT, Left stick")
+        app.read_pad = lambda slot: {"buttons": 0, "lt": 0, "rt": 0, "lx": 0, "ly": 0, "rx": 0, "ry": 0}
+        app._tick_tester()
+        self.assertEqual(app.w.tester_output.cget("text"), "Sent to games: nothing pressed")
+
+    def test_the_bridge_is_told_where_to_report_the_controller(self):
+        app = self.make_app()
+        cmd = app._command()
+        path = cmd[cmd.index("--live-state") + 1]
+        self.assertEqual(os.path.dirname(path), os.path.dirname(os.path.abspath(self.settings_file)))
+        self.assertEqual(os.path.getsize(path), livestate.SIZE)
+        self.assertIs(app._command()[-1], path)             # the same file every time
+        # the bridge writes, the window reads
+        writer = livestate.Writer(path)
+        self.addCleanup(writer.close)
+        writer.publish({"ZR", "MINUS"}, 0.0, 1.0, 0.0, 0.0)
+        app.proc = FakeProc()
+        app.show_page("tester")
+        self.assertEqual(app.w.tester.lit, {"ZR", "MINUS"})
+        self.assertEqual(app.w.tester.sticks["L3"], (0.0, -tester.STICK_TRAVEL))    # up
+        reader = app.live
+        app._destroy()
+        self.assertIsNone(app.live)
+        self.assertTrue(reader._map.closed)
+
+    def test_works_without_the_shared_file(self):
+        app = self.make_app()
+        with mock.patch.object(gui.livestate, "Reader", side_effect=OSError("read-only disk")):
+            cmd = app._command()
+            self.assertNotIn("--live-state", cmd)
+            self.assertNotIn("--live-state", app._command())    # and it does not keep trying
+        self.assertEqual(self.log(app).count("The Tester can't show the controller"), 1)
+        app.proc = FakeProc()
+        app.show_page("tester")
+        self.assertEqual(app.w.tester.lit, frozenset())
 
 
 class LogAndUpdateTests(GuiTestBase):

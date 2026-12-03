@@ -67,7 +67,9 @@ and its sdist runs an interactive driver installer, so we bundle just its
 |---|---|
 | `gui.py`            | the window: pages, bridge process, tray, settings, updates |
 | `theme.py`          | the look: palettes, a tiny anti-aliased rasteriser, and the ttk styles built from it |
-| `widgets.py`        | cards, switches, segmented controls, scrolling pages, the tester drawing |
+| `widgets.py`        | cards, switches, segmented controls, scrolling pages |
+| `tester.py`         | the Tester page's live picture of the controller |
+| `livestate.py`      | the small shared file the bridge reports buttons and sticks in, which the Tester reads |
 | `assets/`           | the logo shown in the window, one PNG per display scale. Made from `assets/app-icon.png` by `tools/make_icons.py`, which also writes `Switch2ProController.ico` |
 | `tray.py`           | pure-ctypes system tray icon, notifications, single-instance check |
 | `remap.py`          | button remapping: targets, presets, validation (no Windows calls; unit-tested) |
