@@ -44,6 +44,7 @@ from vigem import X360Pad  # noqa: E402
 # apply_profile() swaps in the user's saved mapping before the bridge starts.
 BUTTON_TO_XUSB, TRIGGERS_LEFT, TRIGGERS_RIGHT = remap.compile_mapping(remap.DEFAULT_MAPPING)
 RUMBLE = True          # forward game rumble to the controller's haptics
+LIVE = None            # livestate.Writer: tells the control panel what is being pressed
 
 
 def apply_profile(button_map=None, deadzone=None, rumble=None):
@@ -67,6 +68,15 @@ RECONNECT_WAIT = 0.5   # seconds between reconnect attempts
 READ_TIMEOUT_MS = 200  # per-report read timeout (returns instantly on data)
 MAX_MISSES = 8         # consecutive timeouts (~1.6 s) before re-attaching
 RECREATE_AFTER = 250   # consecutive feed failures (~1 s) before recreating pad
+
+
+def publish(buttons, lx, ly, rx, ry):
+    """Show the control panel's Tester what the controller is doing (if it asked)."""
+    if LIVE is not None:
+        try:
+            LIVE.publish(buttons, lx, ly, rx, ry)
+        except Exception:
+            pass
 
 
 def feed(pad, state):
@@ -241,6 +251,7 @@ def run(debug=False, debug_hz=10.0, dolphin_sync=True, stop_when=None):
                         if not mapping.is_target_report(rep):
                             continue
                         state = mapping.parse(rep)
+                        publish(state.buttons, state.lx, state.ly, state.rx, state.ry)
                         feed(pad, state)
                         feed_fails = 0
                     except Exception as e:

@@ -112,6 +112,13 @@ def make_feeder(pad, counter):
             return
         buttons = int.from_bytes(data[4:8], "little")
         try:
+            lx, ly = blec._stick(data[10:13])
+            rx, ry = blec._stick(data[13:16])
+            lx, ly = norm(lx, cal["LX"]), norm(ly, cal["LY"])
+            rx, ry = norm(rx, cal["RX"]), norm(ry, cal["RY"])
+            if bridge.LIVE is not None:
+                bridge.publish([name for name, bit in SB.items() if buttons & bit],
+                               lx, ly, rx, ry)
             pad.reset()
             for name, bit in SB.items():
                 if buttons & bit:
@@ -122,10 +129,8 @@ def make_feeder(pad, counter):
                 pad.set_trigger_left(1.0)
             if buttons & zr:
                 pad.set_trigger_right(1.0)
-            lx, ly = blec._stick(data[10:13])
-            rx, ry = blec._stick(data[13:16])
-            pad.set_stick_left(norm(lx, cal["LX"]), norm(ly, cal["LY"]))
-            pad.set_stick_right(norm(rx, cal["RX"]), norm(ry, cal["RY"]))
+            pad.set_stick_left(lx, ly)
+            pad.set_stick_right(rx, ry)
             pad.update()
             counter["n"] += 1
         except Exception:

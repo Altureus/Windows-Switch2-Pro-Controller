@@ -16,6 +16,7 @@ Images are flattened onto the colour they sit on (so they are fully opaque) wher
 that colour is known, because Tk draws opaque images far faster than soft-alpha ones.
 """
 import base64
+import itertools
 import math
 import os
 import re
@@ -133,6 +134,37 @@ def sd_outline(sdf, width):
     return out
 
 
+def sd_convex(points):
+    """A convex polygon (corners in either order). Exact inside and along the edges,
+    which is all a small glyph needs."""
+    area = sum(ax * by - bx * ay for (ax, ay), (bx, by) in zip(points, points[1:] + points[:1]))
+    sign = 1.0 if area > 0 else -1.0
+    edges = []
+    for (ax, ay), (bx, by) in zip(points, points[1:] + points[:1]):
+        length = math.hypot(bx - ax, by - ay) or 1.0
+        edges.append((ax, ay, sign * (by - ay) / length, -sign * (bx - ax) / length))
+
+    def sdf(px, py):
+        return max((px - ax) * nx + (py - ay) * ny for ax, ay, nx, ny in edges)
+    return sdf
+
+
+def _png_file(rows, color_type):
+    """PNG bytes from finished rows (color_type 2 = RGB, 6 = RGBA), 8 bits per channel."""
+    bpp = 4 if color_type == 6 else 3
+    width, height = len(rows[0]) // bpp, len(rows)
+    raw = b"".join(b"\x00" + row for row in rows)       # filter byte 0: none
+
+    def chunk(tag, data):
+        body = tag + data
+        return struct.pack(">I", len(data)) + body + struct.pack(">I", zlib.crc32(body))
+
+    return (b"\x89PNG\r\n\x1a\n"
+            + chunk(b"IHDR", struct.pack(">IIBBBBB", width, height, 8, color_type, 0, 0, 0))
+            + chunk(b"IDAT", zlib.compress(raw, 1))
+            + chunk(b"IEND", b""))
+
+
 def stretch_rows(rows, bpp, width, height):
     """Enlarge a 9-slice image (rows of `bpp`-byte pixels) to at least width x height
     by repeating its middle column and middle row.
@@ -166,34 +198,60 @@ class Raster:
         ras.buf = [v / 255.0 for v in data[:ras.w * ras.h * 4]]
         return ras
 
-    def fill(self, sdf, color, alpha=1.0, box=None):
+    def fill(self, sdf, color, alpha=1.0, box=None, inside=None):
+        """Paint a signed-distance shape. `inside(py)` may name, for the pixel row centred
+        on py, the run of pixels (first, end) that the shape covers completely: those are
+        filled in one go and only the pixels around them are worked out one by one."""
         r, g, b = (v / 255.0 for v in hex_rgb(color))
         x0, y0, x1, y1 = box or (0, 0, self.w, self.h)
         x0, y0 = max(0, int(math.floor(x0))), max(0, int(math.floor(y0)))
         x1, y1 = min(self.w, int(math.ceil(x1))), min(self.h, int(math.ceil(y1)))
         buf, w = self.buf, self.w
-        for y in range(y0, y1):
+        if inside is None or alpha < 1.0:
+            runs = ((y, ((x0, x1),)) for y in range(y0, y1))
+        else:
+            solid = [r, g, b, 1.0]
+            runs = []
+            for y in range(y0, y1):
+                first, end = inside(y + 0.5)
+                first, end = max(x0, first), min(x1, end)
+                if end > first:
+                    buf[(y * w + first) * 4:(y * w + end) * 4] = solid * (end - first)
+                    runs.append((y, ((x0, first), (end, x1))))
+                else:
+                    runs.append((y, ((x0, x1),)))
+        for y, spans in runs:
             py = y + 0.5
-            i = (y * w + x0) * 4
-            for x in range(x0, x1):
-                cov = 0.5 - sdf(x + 0.5, py)
-                if cov > 0.0:
-                    sa = (1.0 if cov > 1.0 else cov) * alpha
-                    da = buf[i + 3]
-                    oa = sa + da * (1.0 - sa)
-                    if oa > 0.0:
-                        k = da * (1.0 - sa)
-                        buf[i] = (r * sa + buf[i] * k) / oa
-                        buf[i + 1] = (g * sa + buf[i + 1] * k) / oa
-                        buf[i + 2] = (b * sa + buf[i + 2] * k) / oa
-                        buf[i + 3] = oa
-                i += 4
+            for xa, xb in spans:
+                i = (y * w + xa) * 4
+                for x in range(xa, xb):
+                    cov = 0.5 - sdf(x + 0.5, py)
+                    if cov > 0.0:
+                        sa = (1.0 if cov > 1.0 else cov) * alpha
+                        da = buf[i + 3]
+                        oa = sa + da * (1.0 - sa)
+                        if oa > 0.0:
+                            k = da * (1.0 - sa)
+                            buf[i] = (r * sa + buf[i] * k) / oa
+                            buf[i + 1] = (g * sa + buf[i + 1] * k) / oa
+                            buf[i + 2] = (b * sa + buf[i + 2] * k) / oa
+                            buf[i + 3] = oa
+                    i += 4
         return self
 
     # -- convenience shapes ---------------------------------------------------
     def round_rect(self, x0, y0, x1, y1, r, color, alpha=1.0):
         r = max(0.0, min(r, (x1 - x0) / 2.0, (y1 - y0) / 2.0))
-        return self.fill(sd_round_rect(x0, y0, x1, y1, r), color, alpha, (x0, y0, x1, y1))
+        # completely covered pixels: centres inside the box drawn half a pixel smaller
+        top, bottom, rr = y0 + 0.5, y1 - 0.5, max(0.0, r - 0.5)
+
+        def inside(py):
+            if py < top or py > bottom:
+                return 0, 0
+            t = max(top + rr - py, py - (bottom - rr), 0.0)      # how far into a corner
+            cut = rr - math.sqrt(max(0.0, rr * rr - t * t))
+            return int(math.ceil(x0 + cut + 1e-9)), int(math.floor(x1 - cut - 1e-9))
+        return self.fill(sd_round_rect(x0, y0, x1, y1, r), color, alpha, (x0, y0, x1, y1), inside)
 
     def round_rect_outline(self, x0, y0, x1, y1, r, width, color, alpha=1.0):
         r = max(0.0, min(r, (x1 - x0) / 2.0, (y1 - y0) / 2.0))
@@ -201,8 +259,17 @@ class Raster:
                          (x0, y0, x1, y1))
 
     def circle(self, cx, cy, r, color, alpha=1.0):
+        rr = r - 0.5                                 # centres this close are fully covered
+
+        def inside(py):
+            dy = abs(py - cy)
+            if dy >= rr:
+                return 0, 0
+            half = math.sqrt(rr * rr - dy * dy)
+            return (int(math.ceil(cx - half - 0.5 + 1e-9)),
+                    int(math.floor(cx + half - 0.5 - 1e-9)) + 1)
         return self.fill(sd_circle(cx, cy, r), color, alpha,
-                         (cx - r - 1, cy - r - 1, cx + r + 1, cy + r + 1))
+                         (cx - r - 1, cy - r - 1, cx + r + 1, cy + r + 1), inside)
 
     def circle_outline(self, cx, cy, r, width, color, alpha=1.0):
         return self.fill(sd_outline(sd_circle(cx, cy, r), width), color, alpha,
@@ -218,6 +285,11 @@ class Raster:
         for (ax, ay), (bx, by) in zip(points, points[1:]):
             self.line(ax, ay, bx, by, width, color, alpha)
         return self
+
+    def convex(self, points, color, alpha=1.0):
+        xs, ys = [p[0] for p in points], [p[1] for p in points]
+        return self.fill(sd_convex(points), color, alpha,
+                         (min(xs) - 1, min(ys) - 1, max(xs) + 1, max(ys) + 1))
 
     # -- export ---------------------------------------------------------------
     def png(self, backdrop=None, stretch=None):
@@ -260,17 +332,7 @@ class Raster:
             color_type, bpp = 2, 3
         if stretch:
             rows = stretch_rows(rows, bpp, *stretch)
-        width, height = len(rows[0]) // bpp, len(rows)
-        raw = b"".join(b"\x00" + row for row in rows)       # filter byte 0: none
-
-        def chunk(tag, data):
-            body = tag + data
-            return struct.pack(">I", len(data)) + body + struct.pack(">I", zlib.crc32(body))
-
-        return (b"\x89PNG\r\n\x1a\n"
-                + chunk(b"IHDR", struct.pack(">IIBBBBB", width, height, 8, color_type, 0, 0, 0))
-                + chunk(b"IDAT", zlib.compress(raw, 1))
-                + chunk(b"IEND", b""))
+        return _png_file(rows, color_type)
 
     def stamp(self, other, ox, oy):
         """Composite another Raster onto this one at (ox, oy)."""
@@ -288,6 +350,143 @@ class Raster:
                     self.buf[i + ch] = (other.buf[j + ch] * sa + self.buf[i + ch] * k) / oa
                 self.buf[i + 3] = oa
         return self
+
+
+# ---------------------------------------------------------------------------
+# Big smooth shapes (the tester's controller body)
+# ---------------------------------------------------------------------------
+def smooth_closed(points, steps=8):
+    """A closed curve through `points` (Catmull-Rom), as a polygon with `steps` corners
+    per stretch. Points in a straight line stay a straight line."""
+    n = len(points)
+    out = []
+    for i in range(n):
+        (x0, y0), (x1, y1) = points[i - 1], points[i]
+        (x2, y2), (x3, y3) = points[(i + 1) % n], points[(i + 2) % n]
+        for k in range(steps):
+            t = k / steps
+            t2, t3 = t * t, t * t * t
+            out.append((
+                0.5 * (2 * x1 + (x2 - x0) * t + (2 * x0 - 5 * x1 + 4 * x2 - x3) * t2
+                       + (3 * x1 - x0 - 3 * x2 + x3) * t3),
+                0.5 * (2 * y1 + (y2 - y0) * t + (2 * y0 - 5 * y1 + 4 * y2 - y3) * t2
+                       + (3 * y1 - y0 - 3 * y2 + y3) * t3)))
+    return out
+
+
+def inset_polygon(points, distance):
+    """The polygon moved inwards by `distance` all round (for smooth outlines)."""
+    n = len(points)
+    area = sum(ax * by - bx * ay for (ax, ay), (bx, by) in zip(points, points[1:] + points[:1]))
+    sign = 1.0 if area > 0 else -1.0
+    out = []
+    for i in range(n):
+        (ax, ay), (bx, by), (cx, cy) = points[i - 1], points[i], points[(i + 1) % n]
+        dx, dy = cx - ax, cy - ay               # direction of travel through this corner
+        length = math.hypot(dx, dy) or 1.0
+        out.append((bx - sign * dy / length * distance, by + sign * dx / length * distance))
+    return out
+
+
+_SUB, _UNIT = 15, 17         # 15 sample lines per pixel row; 15 * 17 = 255 = fully covered
+_FULL = re.compile(b"\xff+")
+_PART = re.compile(b"[\x01-\xfe]+")
+
+
+def polygon_coverage(points, width, height):
+    """How much of each pixel a polygon covers: one row of bytes (0..255) per pixel row,
+    or None for a row it does not touch. Edges come out anti-aliased."""
+    lines = height * _SUB
+    crossings = [None] * lines
+    for (x0, y0), (x1, y1) in zip(points, points[1:] + points[:1]):
+        if y0 == y1:
+            continue
+        if y0 > y1:
+            x0, y0, x1, y1 = x1, y1, x0, y0
+        first = max(0, int(math.ceil(y0 * _SUB - 0.5)))
+        last = min(lines, int(math.ceil(y1 * _SUB - 0.5)))
+        slope = (x1 - x0) / (y1 - y0)
+        for k in range(first, last):
+            x = x0 + ((k + 0.5) / _SUB - y0) * slope
+            if crossings[k] is None:
+                crossings[k] = [x]
+            else:
+                crossings[k].append(x)
+    rows = []
+    limit = float(width)
+    for y in range(height):
+        acc = None
+        for k in range(y * _SUB, (y + 1) * _SUB):
+            xs = crossings[k]
+            if xs is None:
+                continue
+            xs.sort()
+            for i in range(0, len(xs) - 1, 2):
+                xa, xb = xs[i], xs[i + 1]
+                xa = 0.0 if xa < 0.0 else limit if xa > limit else xa
+                xb = 0.0 if xb < 0.0 else limit if xb > limit else xb
+                if xb <= xa:
+                    continue
+                if acc is None:
+                    acc = [0] * (width + 2)
+                ia = int(xa)
+                fa = int((xa - ia) * _UNIT + 0.5)
+                acc[ia] += _UNIT - fa
+                acc[ia + 1] += fa
+                ib = int(xb)
+                fb = int((xb - ib) * _UNIT + 0.5)
+                acc[ib] -= _UNIT - fb
+                acc[ib + 1] -= fb
+        rows.append(None if acc is None else bytes(itertools.accumulate(acc))[:width])
+    return rows
+
+
+class Outline:
+    """A large filled shape, drawn straight to an opaque image.
+
+    Raster keeps four numbers per pixel and visits every pixel in Python: fine for a
+    button, far too slow for a shape half the size of the window. Here only the pixels
+    on an edge are worked out one by one; the rest is filled in runs."""
+
+    def __init__(self, width, height):
+        self.w, self.h = max(1, int(width)), max(1, int(height))
+        self.layers = []                    # (coverage rows, rgb bytes), bottom layer first
+
+    def polygon(self, points, color):
+        self.layers.append((polygon_coverage(points, self.w, self.h), bytes(hex_rgb(color))))
+        return self
+
+    def rows(self, backdrop):
+        """The finished image as RGB rows, on the backdrop colour."""
+        back = bytes(hex_rgb(backdrop)) * self.w
+        out = []
+        for y in range(self.h):
+            row = None
+            for cover, rgb in self.layers:
+                line = cover[y]
+                if line is None:
+                    continue
+                if row is None:
+                    row = bytearray(back)
+                for m in _FULL.finditer(line):
+                    a, b = m.span()
+                    row[a * 3:b * 3] = rgb * (b - a)
+                r, g, bl = rgb
+                for m in _PART.finditer(line):
+                    for x in range(*m.span()):
+                        k = line[x]
+                        i = x * 3
+                        row[i] = (row[i] * (255 - k) + r * k + 127) // 255
+                        row[i + 1] = (row[i + 1] * (255 - k) + g * k + 127) // 255
+                        row[i + 2] = (row[i + 2] * (255 - k) + bl * k + 127) // 255
+            out.append(back if row is None else bytes(row))
+        return out
+
+    def png(self, backdrop=None, stretch=None):
+        """PNG bytes, always opaque (so there must be a backdrop colour)."""
+        if backdrop is None:
+            raise ValueError("an Outline is drawn onto a backdrop colour")
+        return _png_file(self.rows(backdrop), 2)
 
 
 def png_size(data):
@@ -502,6 +701,19 @@ def forget(root):
     root.__dict__.pop("_s2pro_themes", None)
 
 
+class _Shapes(dict):
+    """name -> a drawn shape. A shape can instead be registered in `later` as a function;
+    it is then drawn the first time something asks for it."""
+
+    def __init__(self):
+        super().__init__()
+        self.later = {}
+
+    def __missing__(self, name):
+        shape = self[name] = self.later.pop(name)()
+        return shape
+
+
 class Theme:
     SURFACES = ("bg", "card", "side", "inset")
     SOFT = ("accent_soft", "warning_soft", "danger_soft", "success_soft")
@@ -543,8 +755,9 @@ class Theme:
         c["danger_press"] = mix(c["danger"], "#000000", 0.12)
         c["on_accent_dim"] = mix(c["on_accent"], c["accent"], 0.4)
         c["tester_body"] = mix(c["card"], c["inset"], 0.6)
+        c["tester_edge"] = mix(c["card_border"], c["control_border"], 0.7)
         self.s = max(0.75, float(scale))
-        self.ras = {}             # name -> Raster (the source shapes)
+        self.ras = _Shapes()      # name -> Raster (the source shapes)
         self.stretch = {}         # name -> (width, height) a 9-slice shape is enlarged to
         self._photos = {}         # (name, backdrop colour or None) -> PhotoImage
         self.name = f"s2pro-{self.mode}-{round(self.s * 100)}"
@@ -766,33 +979,6 @@ class Theme:
             shape.round_rect(0, 0, n, n / 2.0, px(radius), "#ffffff", 0.08)
             icon = draw_icon("gamepad", px(glyph), "#ffffff", stroke)
             ras[key] = shape.stamp(icon, (n - icon.w) // 2, (n - icon.h) // 2)
-
-        # controller tester pieces
-        off_fill, off_border = c["control"], c["control_border"]
-        bw = max(1, px(1.5))
-        for key, size_, radius in (("t_round", 34, 17), ("t_small", 24, 12), ("t_dpad", 26, 6)):
-            n, r = px(size_), px(radius)
-            shape = Raster(n, n).round_rect(0, 0, n, n, r, off_border)
-            ras[key] = shape.round_rect(bw, bw, n - bw, n - bw, max(0, r - bw), off_fill)
-            ras[key + "_on"] = Raster(n, n).round_rect(0, 0, n, n, r, c["accent"])
-        w, h = px(84), px(22)
-        shape = Raster(w, h).round_rect(0, 0, w, h, px(8), off_border)
-        ras["t_bar"] = shape.round_rect(bw, bw, w - bw, h - bw, px(8) - bw, off_fill)
-        ras["t_bar_on"] = Raster(w, h).round_rect(0, 0, w, h, px(8), c["accent"])
-        n = px(92)
-        shape = Raster(n, n).circle(n / 2.0, n / 2.0, n / 2.0, off_border)
-        ras["t_ring"] = shape.circle(n / 2.0, n / 2.0, n / 2.0 - bw, c["inset"])
-        # controller body: four corner pieces (the straight parts are plain canvas items)
-        r = px(56)
-        body, edge = c["tester_body"], c["card_border"]
-        for key, (ox, oy) in (("t_body_nw", (0, 0)), ("t_body_ne", (-r, 0)),
-                              ("t_body_sw", (0, -r)), ("t_body_se", (-r, -r))):
-            shape = Raster(r, r).round_rect(ox, oy, ox + 2 * r, oy + 2 * r, r, edge)
-            ras[key] = shape.round_rect(ox + bw, oy + bw, ox + 2 * r - bw, oy + 2 * r - bw,
-                                        r - bw, body)
-        n = px(38)
-        ras["t_stick"] = Raster(n, n).circle(n / 2.0, n / 2.0, n / 2.0, c["muted"])
-        ras["t_stick_on"] = Raster(n, n).circle(n / 2.0, n / 2.0, n / 2.0, c["accent"])
 
     # -- ttk styles -----------------------------------------------------------
     def _build_styles(self):

@@ -179,6 +179,75 @@ class BridgeProfileTests(unittest.TestCase):
         feeder(None, self.ble_report(blec, "GR"))
         self.assertEqual((pad.buttons, pad.lt, pad.rt), (0, 0.0, 1.0))
 
+    # ---- telling the control panel what is pressed (the Tester) ----------------
+    class FakeLive:
+        def __init__(self):
+            self.seen = []
+
+        def publish(self, buttons, lx, ly, rx, ry):
+            self.seen.append((set(buttons), lx, ly, rx, ry))
+
+    def test_nothing_is_shared_unless_asked(self):
+        self.assertIsNone(self.bridge.LIVE)
+        self.bridge.publish({"A"}, 0, 0, 0, 0)               # a no-op, not an error
+
+    def test_usb_state_is_shared_as_the_controller_sent_it(self):
+        live = self.bridge.LIVE = self.FakeLive()
+        self.bridge.apply_profile(button_map=dict(remap.DEFAULT_MAPPING, A="B", C="NONE"))
+        self.bridge.publish({"A", "C"}, 0.5, -0.5, 0.0, 1.0)
+        self.assertEqual(live.seen, [({"A", "C"}, 0.5, -0.5, 0.0, 1.0)])   # before any remapping
+
+    def test_a_failing_share_never_reaches_the_bridge_loop(self):
+        self.bridge.LIVE = mock.Mock()
+        self.bridge.LIVE.publish.side_effect = OSError("file went away")
+        self.bridge.publish({"A"}, 0, 0, 0, 0)
+
+    def test_bluetooth_state_is_shared_too(self):
+        import ble_bridge
+        import ble_connect as blec
+        live = self.bridge.LIVE = self.FakeLive()
+        pad = FakePad()
+        feeder = ble_bridge.make_feeder(pad, {"n": 0})
+        low, high = self.mapping.STICK_CAL["LX"]
+        feeder(None, self.ble_report(blec, "CAPTURE", "GL", "UP", sticks=(high, 2048, 2048, 2048)))
+        buttons, lx, _ly, _rx, _ry = live.seen[-1]
+        self.assertEqual(buttons, {"CAPTURE", "GL", "UP"})    # CAPTURE is unmapped but still shown
+        self.assertEqual(lx, 1.0)
+        self.assertEqual(pad.left[0], 1.0)                    # and the pad still gets the stick
+
+    def test_launcher_opens_the_shared_file_when_given_one(self):
+        import os
+        import tempfile
+        import livestate
+        sys.modules.pop("launch", None)
+        self.addCleanup(sys.modules.pop, "launch", None)
+        import launch
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, livestate.FILE_NAME)
+            reader = livestate.Reader(path)
+            launch._share_live_state(path)
+            try:
+                self.bridge.publish({"HOME"}, 0, 0, 0, 0)
+                self.assertEqual(reader.read()["buttons"], {"HOME"})
+            finally:
+                self.bridge.LIVE.close()
+                reader.close()
+
+    def test_launcher_carries_on_if_the_shared_file_cannot_be_opened(self):
+        import io
+        import os
+        import tempfile
+        from contextlib import redirect_stdout
+        sys.modules.pop("launch", None)
+        self.addCleanup(sys.modules.pop, "launch", None)
+        import launch
+        with tempfile.TemporaryDirectory() as tmp:
+            out = io.StringIO()
+            with redirect_stdout(out):
+                launch._share_live_state(os.path.join(tmp, "no-such-folder", "x.bin"))
+        self.assertIsNone(self.bridge.LIVE)
+        self.assertIn("the Tester will not show input", out.getvalue())
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -34,7 +34,8 @@ python -m PyInstaller --onefile --windowed --noconfirm --clean ^
   --hidden-import vigem --hidden-import xinput --hidden-import autostart ^
   --hidden-import tray --hidden-import theme --hidden-import widgets ^
   --hidden-import settings --hidden-import remap --hidden-import status ^
-  --hidden-import updates --hidden-import version ^
+  --hidden-import updates --hidden-import version --hidden-import tester ^
+  --hidden-import livestate ^
   procon2\gui.py
 if errorlevel 1 exit /b 1
 echo.

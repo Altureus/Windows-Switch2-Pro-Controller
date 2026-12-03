@@ -73,6 +73,16 @@ def _apply_profile(config=None):
         print(f"[launch] (saved profile not applied: {type(e).__name__}: {e})")
 
 
+def _share_live_state(file):
+    """Report the controller's buttons and sticks to the control panel's Tester."""
+    try:
+        import bridge
+        import livestate
+        bridge.LIVE = livestate.Writer(file)
+    except Exception as e:
+        print(f"[launch] (the Tester will not show input: {type(e).__name__}: {e})")
+
+
 def _run_usb(debug, stop_when=None):
     import bridge
     return bridge.run(debug=debug, stop_when=stop_when)
@@ -123,6 +133,9 @@ def main():
                          "(default: the control panel's saved settings)")
     ap.add_argument("--no-profile", action="store_true",
                     help="ignore the saved button mapping / dead zone / rumble choice")
+    ap.add_argument("--live-state", metavar="FILE",
+                    help="share the controller's buttons and sticks through this file "
+                         "(the control panel's Tester reads it)")
     args = ap.parse_args()
 
     if args.usb and args.bluetooth:
@@ -130,6 +143,8 @@ def main():
         return
     if not args.no_profile:
         _apply_profile(args.config)
+    if args.live_state:
+        _share_live_state(args.live_state)
     try:
         if args.usb:
             _run_usb(args.debug)
