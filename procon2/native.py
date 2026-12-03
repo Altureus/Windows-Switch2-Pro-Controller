@@ -11,24 +11,41 @@ a cable. usbip-win2 is the one thing the user has to install for this mode:
     pad.open()                      # raises NativeError with a message for the user
     pad.set_state({"A"}, lx, ly, rx, ry)
     pad.close()                     # unplugs it
+
+download_driver() fetches the driver's installer for the control panel's
+"Install driver" button, and refuses anything but the exact file named below.
 """
+import hashlib
 import os
+import platform
 import re
 import shutil
 import subprocess
+import urllib.request
 
 import ns2pro
 import usbip
 
 DRIVER_NAME = "usbip-win2"
 DRIVER_PAGE = "https://github.com/vadimgrn/usbip-win2/releases"
+# The release this program was tried with, and its two installers: file name,
+# size in bytes, SHA-256. Both are signed by the driver's publisher.
+DRIVER_VERSION = "0.9.8.0"
+DRIVER_DOWNLOAD = "https://github.com/vadimgrn/usbip-win2/releases/download/v.0.9.8.0/"
+DRIVER_SETUPS = {
+    "x64": ("USBip-0.9.8.0-x64.exe", 26390744,
+            "81f426741f7ee2ed991febe24a22daca8400b6ae2f171054e3fb404897e15d39"),
+    "arm64": ("USBip-0.9.8.0-arm64.exe", 19158032,
+              "fa5dab657380ed99d7ed953010aae79ad9be478eddfeb2d72c22309fb48bc35e"),
+}
 _NO_WINDOW = 0x08000000 if os.name == "nt" else 0
 _RE_PORT = re.compile(r"port\s+(\d+)", re.IGNORECASE)
 
 
 class NativeError(RuntimeError):
     """Native mode could not start. str() is a sentence for the user; .code is one of
-    "driver_missing", "port_busy", "attach_failed"."""
+    "driver_missing", "port_busy", "attach_failed" (and, from download_driver(),
+    "download_failed" or "download_mismatch")."""
 
     def __init__(self, code, message):
         super().__init__(message)
@@ -52,6 +69,75 @@ def find_client():
 
 def driver_installed():
     return find_client() is not None
+
+
+def driver_setup(machine=None):
+    """(file name, size, SHA-256) of the driver's installer for this PC."""
+    machine = (machine or platform.machine()).lower()
+    return DRIVER_SETUPS["arm64" if machine in ("arm64", "aarch64") else "x64"]
+
+
+def _is_the_setup(path, size, digest):
+    try:
+        if os.path.getsize(path) != size:
+            return False
+        sha = hashlib.sha256()
+        with open(path, "rb") as f:
+            for block in iter(lambda: f.read(1 << 16), b""):
+                sha.update(block)
+        return sha.hexdigest() == digest
+    except OSError:
+        return False
+
+
+def download_driver(folder, machine=None, opener=urllib.request.urlopen, progress=None,
+                    timeout=30.0):
+    """Download the driver's installer into folder. -> its path.
+
+    The file is kept only if it is byte for byte the one named in DRIVER_SETUPS;
+    anything else is deleted and NativeError raised. progress(bytes so far, total)
+    is called as it arrives. Nothing about the user or the PC is sent."""
+    name, size, digest = driver_setup(machine)
+    path = os.path.join(folder, name)
+    if _is_the_setup(path, size, digest):            # left by an earlier try
+        return path
+    part = path + ".part"
+    sha = hashlib.sha256()
+    got = 0
+    try:
+        os.makedirs(folder, exist_ok=True)
+        request = urllib.request.Request(DRIVER_DOWNLOAD + name,
+                                         headers={"User-Agent": "Switch2ProBridge"})
+        with opener(request, timeout=timeout) as response, open(part, "wb") as out:
+            while got <= size:
+                block = response.read(1 << 16)
+                if not block:
+                    break
+                got += len(block)
+                sha.update(block)
+                out.write(block)
+                if progress:
+                    progress(min(got, size), size)
+    except Exception as e:
+        _remove(part)
+        raise NativeError("download_failed",
+                          f"The {DRIVER_NAME} driver could not be downloaded "
+                          f"({type(e).__name__}: {e}). Get it from {DRIVER_PAGE}")
+    if got != size or sha.hexdigest() != digest:
+        _remove(part)
+        raise NativeError("download_mismatch",
+                          f"The download is not the {DRIVER_NAME} {DRIVER_VERSION} installer "
+                          f"this app expects, so it was not opened. Get the driver from "
+                          f"{DRIVER_PAGE}")
+    os.replace(part, path)
+    return path
+
+
+def _remove(path):
+    try:
+        os.remove(path)
+    except OSError:
+        pass
 
 
 def _run(client, *args, timeout=30):

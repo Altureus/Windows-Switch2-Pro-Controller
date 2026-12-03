@@ -56,20 +56,14 @@ FEATURE_BUTTONS, FEATURE_STICKS, FEATURE_MOTION = 0x01, 0x02, 0x04
 FEATURE_MOUSE, FEATURE_RUMBLE, FEATURE_MAGNETOMETER = 0x10, 0x20, 0x80
 ACK = 0xF8
 
-# Buttons in report 0x05, a 32-bit field: the Bluetooth report's own layout.
-COMMON_BUTTONS = {
-    "Y": 0x01, "X": 0x02, "B": 0x04, "A": 0x08, "R": 0x40, "ZR": 0x80,
-    "MINUS": 0x100, "PLUS": 0x200, "R3": 0x400, "L3": 0x800,
-    "HOME": 0x1000, "CAPTURE": 0x2000, "C": 0x4000,
-    "DOWN": 0x10000, "UP": 0x20000, "RIGHT": 0x40000, "LEFT": 0x80000,
-    "L": 0x400000, "ZL": 0x800000, "GR": 0x1000000, "GL": 0x2000000,
-}
+COMMON_BUTTONS = mapping.COMMON_BUTTONS     # report 0x05's 32-bit button field
 BUTTONS = tuple(COMMON_BUTTONS)
 
 # ---- USB identity -------------------------------------------------------------
 # Device descriptor: USB 2.0, class EF/02/01 (composite with interface
 # associations), 64-byte endpoint 0, 057E:2069, release 1.01, strings 1/2/3.
 DEVICE_DESCRIPTOR = bytes.fromhex("12010002ef0201407e056920010101020301")
+PRODUCT = "Switch 2 Pro Controller"
 
 # HID report descriptor. Three reports of 63 bytes each after the report ID:
 # input 0x05, input 0x09 and output 0x02, as opaque bytes on a game pad
@@ -206,7 +200,11 @@ class VirtualPro(usbip.Device):
     config_descriptor = CONFIG_DESCRIPTOR
 
     def __init__(self, serial=SERIAL, interface_guid=INTERFACE_GUID):
-        self.strings = {1: "Nintendo", 2: "Switch 2 Pro Controller", 3: serial}
+        # 4 names the configuration and 5 and 6 the two interfaces. Windows takes
+        # the game controller's name from 5, so they all carry the product's name.
+        # (What the real controller answers for these three is not on record.)
+        self.strings = {1: "Nintendo", 2: PRODUCT, 3: serial,
+                        4: PRODUCT, 5: PRODUCT, 6: PRODUCT}
         self.memory = factory_memory(serial)
         self._properties = ms_properties(interface_guid)
         self._lock = threading.Lock()

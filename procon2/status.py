@@ -4,7 +4,8 @@ status.py -- turn the bridge's console output into structured status.
 
 The bridge (launch.py and friends) reports what it is doing as plain log lines.
 BridgeStatus reads those lines and tracks: which transport is active, whether the
-controller is connected, the XInput slot of the virtual pad and the report rate.
+controller is connected, what games see (an Xbox pad or, in native mode, the
+controller itself), the XInput slot of the virtual pad and the report rate.
 Pure Python, no Windows imports -- unit-tested in tests/test_status.py.
 """
 import re
@@ -13,6 +14,7 @@ _RE_BT_CONNECTED = re.compile(r"\[ble-bridge\] connected to ([0-9A-Fa-f:]+)")
 _RE_USB_ATTACHED = re.compile(r"\[bridge\] attached to '([^']*)'")
 _RE_SLOT = re.compile(r"XInput/(\d)")
 _RE_RATE = re.compile(r"live:\s*([\d.]+)\s*reports/s")
+_RE_NATIVE_FAILED = re.compile(r"native mode cannot start \((\w+)\)")
 
 
 class BridgeStatus:
@@ -23,7 +25,11 @@ class BridgeStatus:
       ("disconnected", transport, reason)
       ("slot", n)
       ("rate", reports_per_second)
+      ("output", "xbox" | "native")
+      ("plugged", True | False)             native mode's virtual Switch 2 Pro Controller
       ("problem", code)                     code = "driver_missing" | "bleak_missing" | "steam"
+                                            | "native_driver_missing" | "native_port_busy"
+                                            | "native_attach_failed"
     """
 
     def __init__(self):
@@ -32,6 +38,8 @@ class BridgeStatus:
         self.detail = ""          # Bluetooth address or USB product name
         self.slot = None          # XInput slot of the virtual pad
         self.rate = None          # reports per second (last heartbeat)
+        self.output = None        # "xbox" | "native" | None  (what games see)
+        self.plugged = False      # native mode: the virtual Switch 2 Pro is plugged in
 
     # -- helpers --------------------------------------------------------------
     def _connect(self, transport, detail):
@@ -44,6 +52,18 @@ class BridgeStatus:
             self.detail = detail
             events.append(("connected", transport, detail))
         return events
+
+    def _set_output(self, output):
+        if output == self.output:
+            return []
+        self.output = output
+        return [("output", output)]
+
+    def _set_plugged(self, plugged):
+        if plugged == self.plugged:
+            return []
+        self.plugged = plugged
+        return [("plugged", plugged)]
 
     def _disconnect(self, reason):
         if not self.connected:
@@ -75,8 +95,17 @@ class BridgeStatus:
             self.transport = "usb" if "WIRED" in line else "bluetooth"
         elif "[bridge] creating virtual" in line:
             self.transport = "usb"
+            events += self._set_output("xbox")
+        elif "[bridge] native mode:" in line:
+            self.transport = "usb"
+            events += self._set_output("native")
         elif "[ble-bridge] creating virtual" in line:
             self.transport = "bluetooth"
+            events += self._set_output("native" if "native mode" in line else "xbox")
+        elif "[launch] output: native" in line:
+            events += self._set_output("native")
+        elif "[ble-bridge] virtual Switch 2 Pro Controller is plugged in" in line:
+            events += self._set_plugged(True)
 
         m = _RE_BT_CONNECTED.search(line)
         if m:
@@ -99,9 +128,13 @@ class BridgeStatus:
             events += self._disconnect("bridge stopping")
         elif "virtual pad removed" in line:
             events += self._disconnect("bridge stopping")
+            events += self._set_plugged(False)
             self.slot = None
 
-        if "BUS_NOT_FOUND" in line:
+        m = _RE_NATIVE_FAILED.search(line)
+        if m:
+            events.append(("problem", "native_" + m.group(1)))
+        elif "BUS_NOT_FOUND" in line:
             events.append(("problem", "driver_missing"))
         elif "needs the 'bleak' package" in line:
             events.append(("problem", "bleak_missing"))
@@ -112,7 +145,9 @@ class BridgeStatus:
     def stopped(self):
         """The bridge process ended. Returns the events that implies."""
         events = self._disconnect("bridge stopped")
+        events += self._set_plugged(False)
         self.transport = None
         self.slot = None
         self.rate = None
+        self.output = None
         return events

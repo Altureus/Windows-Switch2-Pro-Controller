@@ -126,6 +126,47 @@ def is_target_report(report):
     return bool(report) and len(report) >= 6 and report[0] == REPORT_ID
 
 
+# ---- report 0x05 -----------------------------------------------------------
+# The controller's other input report: the layout it also uses over Bluetooth,
+# with the report ID in front. A host that asks for motion (Steam does) switches
+# the controller to this one, so native mode has to read both.
+COMMON_REPORT_ID = 0x05
+COMMON_BUTTONS = {
+    "Y": 0x01, "X": 0x02, "B": 0x04, "A": 0x08, "R": 0x40, "ZR": 0x80,
+    "MINUS": 0x100, "PLUS": 0x200, "R3": 0x400, "L3": 0x800,
+    "HOME": 0x1000, "CAPTURE": 0x2000, "C": 0x4000,
+    "DOWN": 0x10000, "UP": 0x20000, "RIGHT": 0x40000, "LEFT": 0x80000,
+    "L": 0x400000, "ZL": 0x800000, "GR": 0x1000000, "GL": 0x2000000,
+}
+COMMON_LEFT_STICK = (0x0B, 0x0C, 0x0D)
+COMMON_RIGHT_STICK = (0x0E, 0x0F, 0x10)
+
+
+def parse_common(report):
+    """Report 0x05 -> ParsedState. Neutral if the report is too short."""
+    st = ParsedState()
+    if not report or len(report) <= max(COMMON_RIGHT_STICK):
+        return st
+    mask = int.from_bytes(report[5:9], "little")
+    st.counter = report[1]
+    st.raw_btn = (report[5], report[6], report[7])
+    st.buttons = {name for name, bit in COMMON_BUTTONS.items() if mask & bit}
+    lx, ly = _unpack_12bit(report, *COMMON_LEFT_STICK)
+    rx, ry = _unpack_12bit(report, *COMMON_RIGHT_STICK)
+    st.lx, st.ly = _norm(lx, STICK_CAL["LX"]), _norm(ly, STICK_CAL["LY"])
+    st.rx, st.ry = _norm(rx, STICK_CAL["RX"]), _norm(ry, STICK_CAL["RY"])
+    return st
+
+
+def parse_any(report):
+    """Either input report -> ParsedState, or None for anything else."""
+    if is_target_report(report):
+        return parse(report)
+    if report and report[0] == COMMON_REPORT_ID and len(report) > max(COMMON_RIGHT_STICK):
+        return parse_common(report)
+    return None
+
+
 # ---- verified mapping override (mapping_data.py) ---------------------------
 try:
     import mapping_data as _md  # noqa

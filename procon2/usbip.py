@@ -337,6 +337,7 @@ class Server:
         try:
             listener.bind(self._address)
             listener.listen(4)
+            listener.settimeout(0.2)             # so close() is noticed on every system
         except OSError:
             listener.close()
             raise
@@ -346,10 +347,14 @@ class Server:
         return self
 
     def close(self):
+        """Stop serving. The port is free again when this returns."""
         self._closing = True
         link = self._link
         if link:
             link.close()
+        thread = self._thread
+        if thread and thread is not threading.current_thread():
+            thread.join(2.0)                     # a socket in accept() keeps its port
         if self._listener:
             try:
                 self._listener.close()
@@ -361,8 +366,11 @@ class Server:
         while not self._closing:
             try:
                 sock, _peer = self._listener.accept()
+            except socket.timeout:
+                continue
             except OSError:
                 return
+            sock.settimeout(None)
             threading.Thread(target=self._client, args=(sock,), name="usbip-client",
                              daemon=True).start()
 

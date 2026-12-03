@@ -7,9 +7,14 @@ launch.py -- one entry point that auto-picks USB or Bluetooth AND hot-switches.
   python procon2/launch.py --bluetooth  # force the wireless (BLE) bridge (no switching)
   python procon2/launch.py --debug      # pass --debug through to the USB bridge
   python procon2/launch.py --no-profile # ignore the saved button mapping / dead zone / rumble
+  python procon2/launch.py --output native   # Windows sees a Switch 2 Pro Controller
+  python procon2/launch.py --output xbox     # Windows sees an Xbox 360 pad (the default)
 
-The button mapping, stick dead zone and rumble on/off chosen in the control panel
-(saved in %APPDATA%\Switch2ProBridge\settings.json) are applied on start.
+The button mapping, stick dead zone, rumble on/off and output chosen in the control
+panel (saved in %APPDATA%\Switch2ProBridge\settings.json) are applied on start.
+
+Output "native" needs the usbip-win2 driver for Bluetooth (see native.py); on a
+cable the controller is native already and the bridge only wakes it.
 
 Auto mode runs the wired bridge whenever the USB cable is connected and the
 wireless bridge otherwise -- and it SWITCHES LIVE when you plug or unplug the
@@ -53,13 +58,14 @@ def _usb_present_cached():
 
 
 def _apply_profile(config=None):
-    """Apply the saved controller profile (button mapping, dead zone, rumble)."""
+    """Apply the saved controller profile (button mapping, dead zone, rumble, output)."""
     try:
         import bridge
         import remap
         import settings
         s = settings.load(config)
-        bridge.apply_profile(button_map=s["mapping"], deadzone=s["deadzone"], rumble=s["rumble"])
+        bridge.apply_profile(button_map=s["mapping"], deadzone=s["deadzone"],
+                             rumble=s["rumble"], output=s["output"])
         notes = []
         if remap.preset_name(s["mapping"]) != "labels":
             notes.append(f"button layout: {remap.preset_name(s['mapping'])}")
@@ -101,6 +107,24 @@ def _run_ble(stop_when=None):
     return asyncio.run(ble_bridge.run(stop_when=stop_when))
 
 
+def _apply_output(output):
+    """--output on the command line wins over the saved choice."""
+    try:
+        import bridge
+        bridge.apply_profile(output=output)
+    except Exception as e:
+        print(f"[launch] (output not applied: {type(e).__name__}: {e})")
+
+
+def _announce_output():
+    try:
+        import bridge
+        if bridge.OUTPUT == "native":
+            print("[launch] output: native (Windows sees a Switch 2 Pro Controller).")
+    except Exception:
+        pass
+
+
 def _supervise(debug):
     print("[launch] AUTO mode: USB while the cable is plugged in, else Bluetooth.")
     print("[launch] Plug or unplug the cable to switch live. Ctrl+C to quit.\n")
@@ -122,7 +146,7 @@ def _supervise(debug):
 
 def main():
     ap = argparse.ArgumentParser(
-        description="Switch 2 Pro -> Xbox 360 pad (auto USB/Bluetooth, live hot-switch)")
+        description="Switch 2 Pro Controller bridge (auto USB/Bluetooth, live hot-switch)")
     ap.add_argument("--usb", action="store_true", help="force the wired USB bridge")
     ap.add_argument("--bluetooth", "--ble", dest="bluetooth", action="store_true",
                     help="force the wireless Bluetooth bridge")
@@ -133,6 +157,9 @@ def main():
                          "(default: the control panel's saved settings)")
     ap.add_argument("--no-profile", action="store_true",
                     help="ignore the saved button mapping / dead zone / rumble choice")
+    ap.add_argument("--output", choices=("xbox", "native"),
+                    help="what games see: an Xbox 360 pad, or the Switch 2 Pro Controller "
+                         "itself (default: the control panel's saved choice, else xbox)")
     ap.add_argument("--live-state", metavar="FILE",
                     help="share the controller's buttons and sticks through this file "
                          "(the control panel's Tester reads it)")
@@ -143,6 +170,9 @@ def main():
         return
     if not args.no_profile:
         _apply_profile(args.config)
+    if args.output:
+        _apply_output(args.output)
+    _announce_output()
     if args.live_state:
         _share_live_state(args.live_state)
     try:

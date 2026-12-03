@@ -93,7 +93,11 @@ class IdentityTests(unittest.TestCase):
         self.assertEqual(pad.string(1)[2:].decode("utf-16-le"), "Nintendo")
         self.assertEqual(pad.string(2)[2:].decode("utf-16-le"), "Switch 2 Pro Controller")
         self.assertEqual(pad.string(3)[2:].decode("utf-16-le"), ns2pro.SERIAL)
-        for missing in (4, 5, 6):                              # the real one stalls these too
+        # Windows names the game controller after string 5, the HID interface's
+        for index in (4, 5, 6):
+            self.assertEqual(pad.string(index)[2:].decode("utf-16-le"),
+                             "Switch 2 Pro Controller")
+        for missing in (7, 8, 0x10):
             self.assertIsNone(pad.string(missing))
 
     def test_windows_is_told_to_use_winusb_for_the_command_interface(self):

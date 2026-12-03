@@ -16,6 +16,7 @@ APP_DIR_NAME = "Switch2ProBridge"
 DEFAULTS = {
     # connection
     "mode": "auto",                 # auto | usb | bluetooth
+    "output": "xbox",               # xbox | native: what games see (see native.py)
     "debug": False,
     # app behaviour
     "theme": "system",              # system | dark | light
@@ -32,6 +33,7 @@ DEFAULTS = {
 
 _CHOICES = {
     "mode": ("auto", "usb", "bluetooth"),
+    "output": ("xbox", "native"),
     "theme": ("system", "dark", "light"),
 }
 

@@ -91,8 +91,9 @@ class UI:
         right.grid(row=0, column=1, sticky="e", padx=(self.px(16), 0))
         return row, right
 
-    def banner(self, parent, kind, icon, title, text, actions=()):
-        """kind: info | warning | danger | success. actions: [(label, command, style)]."""
+    def banner(self, parent, kind, icon, title, text, actions=(), wrap=470):
+        """kind: info | warning | danger | success. actions: [(label, command, style)].
+        wrap: the text's line width; make it narrower for more than one action."""
         soft = {"info": "accent_soft", "warning": "warning_soft", "danger": "danger_soft",
                 "success": "success_soft"}[kind]
         c = self.c
@@ -105,7 +106,7 @@ class UI:
                  anchor="w").grid(row=0, column=1, sticky="w")
         if text:
             tk.Label(box, text=text, font=self.t.font("small"), fg=c["muted"], bg=c[soft], bd=0,
-                     anchor="w", justify="left", wraplength=self.px(470)).grid(
+                     anchor="w", justify="left", wraplength=self.px(wrap)).grid(
                 row=1, column=1, sticky="w")
         col = 2
         for label, command, style in actions:

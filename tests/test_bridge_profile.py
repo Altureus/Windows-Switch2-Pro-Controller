@@ -248,6 +248,182 @@ class BridgeProfileTests(unittest.TestCase):
         self.assertIsNone(self.bridge.LIVE)
         self.assertIn("the Tester will not show input", out.getvalue())
 
+    # ---- native mode -------------------------------------------------------------
+    def test_output_is_part_of_the_profile(self):
+        self.assertEqual(self.bridge.OUTPUT, "xbox")
+        self.bridge.apply_profile(output="native")
+        self.assertEqual(self.bridge.OUTPUT, "native")
+        self.bridge.apply_profile(output="something else")       # ignored
+        self.bridge.apply_profile()
+        self.assertEqual(self.bridge.OUTPUT, "native")
+        self.bridge.apply_profile(output="xbox")
+        self.assertEqual(self.bridge.OUTPUT, "xbox")
+
+    def test_launcher_applies_the_saved_output_and_the_command_line_wins(self):
+        import io
+        import json
+        import os
+        import tempfile
+        from contextlib import redirect_stdout
+        sys.modules.pop("launch", None)
+        self.addCleanup(sys.modules.pop, "launch", None)
+        import launch
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = os.path.join(tmp, "settings.json")
+            with open(cfg, "w", encoding="utf-8") as f:
+                json.dump({"output": "native"}, f)
+            out = io.StringIO()
+            with redirect_stdout(out):
+                launch._apply_profile(cfg)
+                launch._announce_output()
+        self.assertEqual(self.bridge.OUTPUT, "native")
+        self.assertIn("[launch] output: native", out.getvalue())
+        out = io.StringIO()
+        with redirect_stdout(out):
+            launch._apply_output("xbox")
+            launch._announce_output()
+        self.assertEqual(self.bridge.OUTPUT, "xbox")
+        self.assertEqual(out.getvalue(), "")                      # Xbox is the quiet default
+
+    class FakeNativePad:
+        def __init__(self):
+            self.states = []
+
+        def set_state(self, buttons, lx, ly, rx, ry, extra=None):
+            self.states.append((set(buttons), lx, ly, rx, ry, extra))
+
+    def test_native_feeder_passes_the_controller_through(self):
+        import ble_bridge
+        import ble_connect as blec
+        live = self.bridge.LIVE = self.FakeLive()
+        # a mapping and a dead zone that must NOT touch what the host gets
+        self.bridge.apply_profile(button_map=dict(remap.DEFAULT_MAPPING, A="B", C="NONE"),
+                                  deadzone=0.3)
+        pad, counter = self.FakeNativePad(), {"n": 0}
+        feeder = ble_bridge.make_native_feeder(pad, counter)
+        low, high = self.mapping.STICK_CAL["LX"]
+        middle = (low + high) // 2
+        nudge = middle + (high - low) // 20                       # 10 % out: inside the dead zone
+        data = self.ble_report(blec, "A", "C", "GL", sticks=(nudge, 2048, 2048, 2048))
+        feeder(None, data)
+        buttons, lx, _ly, _rx, _ry, extra = pad.states[-1]
+        self.assertEqual(buttons, {"A", "C", "GL"})
+        self.assertAlmostEqual(lx, 0.1, delta=0.01)
+        self.assertEqual(extra, data)                             # motion, battery and the rest
+        self.assertEqual(live.seen[-1][0], {"A", "C", "GL"})      # the Tester sees it too
+        self.assertEqual(counter["n"], 1)
+        feeder(None, self.ble_report(blec, sticks=(high + 500, 0, 2048, 2048)))
+        self.assertEqual(pad.states[-1][1], 1.0)                  # held inside -1 .. 1
+        feeder(None, b"short")
+        self.assertEqual(counter["n"], 2)
+
+    def test_host_settings_become_commands_for_the_real_controller(self):
+        import types as types_
+        import ble_bridge
+        import ble_connect as blec
+        pad = types_.SimpleNamespace(feature_mask=0x27, features=0x27, leds=0x01)
+        sent = {"features": 0, "leds": 0}
+        self.assertEqual(ble_bridge._setting_commands(pad, sent), [
+            (blec.COMMAND_FEATURE, blec.SUB_FEATURE_INIT, bytes([0x27, 0, 0, 0])),
+            (blec.COMMAND_FEATURE, blec.SUB_FEATURE_ENABLE, bytes([0x27, 0, 0, 0])),
+            (ble_bridge.COMMAND_LEDS, ble_bridge.SUB_SET_LEDS, bytes([0x01]) + bytes(7)),
+        ])
+        self.assertEqual(ble_bridge._setting_commands(pad, sent), [])     # nothing new
+        pad.features = 0x23                                               # motion switched off
+        self.assertEqual(ble_bridge._setting_commands(pad, sent), [
+            (blec.COMMAND_FEATURE, ble_bridge.SUB_FEATURE_DISABLE, bytes([0x04, 0, 0, 0]))])
+        pad.leds = 0x03
+        self.assertEqual(ble_bridge._setting_commands(pad, sent), [
+            (ble_bridge.COMMAND_LEDS, ble_bridge.SUB_SET_LEDS, bytes([0x03]) + bytes(7))])
+
+    def test_bluetooth_bridge_says_why_native_mode_cannot_start(self):
+        import asyncio
+        import io
+        from contextlib import redirect_stdout
+        import ble_bridge
+        self.bridge.apply_profile(output="native")
+        error = ble_bridge.native.NativeError("driver_missing", "Native mode needs the driver.")
+        out = io.StringIO()
+        with mock.patch.object(ble_bridge.native, "NativePad") as pad, redirect_stdout(out):
+            pad.return_value.open.side_effect = error
+            result = asyncio.run(ble_bridge.run())
+        self.assertEqual(result, "quit")
+        self.assertIn("[ble-bridge] native mode cannot start (driver_missing): "
+                      "Native mode needs the driver.", out.getvalue())
+
+    def native_usb_run(self, reports, wake=True):
+        """Run bridge.run_native() against a fake controller that sends these reports
+        (None = a read that timed out), then goes quiet. -> (result, output, woken)."""
+        import io
+        from contextlib import redirect_stdout
+        bridge = self.bridge
+        queue = list(reports)
+        woken = []
+        reads = {"n": 0}
+
+        def read_report(_h, _length, _timeout):
+            reads["n"] += 1
+            return queue.pop(0) if queue else None
+
+        def wake_():
+            woken.append(reads["n"])
+            return wake
+
+        bridge.hid.find_device = lambda: {"path": "pad", "in_len": 64,
+                                          "product": "Switch 2 Pro Controller"}
+        bridge.hid.open_for_read = lambda path, write=False: "handle"
+        bridge.hid.read_report = read_report
+        bridge.hid.close = lambda h: None
+        bridge.winusb.wake = wake_
+        out = io.StringIO()
+        with mock.patch.object(bridge.time, "sleep"), redirect_stdout(out):
+            result = bridge.run_native(stop_when=lambda: reads["n"] >= len(reports) + 4)
+        return result, out.getvalue(), woken
+
+    def usb_report(self, *buttons):
+        rep = bytearray(64)
+        rep[0] = self.mapping.REPORT_ID
+        for name in buttons:
+            index, bit = self.mapping.BUTTON_BITS[name]
+            rep[index] |= 1 << bit
+        return bytes(rep)
+
+    def test_native_usb_makes_no_pad_and_reads_along(self):
+        live = self.bridge.LIVE = self.FakeLive()
+        created = []
+        self.bridge.X360Pad = lambda: created.append(1)
+        self.bridge.apply_profile(output="native")
+        result, text, woken = self.native_usb_run([self.usb_report("A"), self.usb_report("B", "ZL")])
+        self.assertEqual(result, "switch")
+        self.assertEqual(created, [])                              # no Xbox pad in native mode
+        self.assertIn("[bridge] native mode:", text)
+        self.assertIn("[bridge] attached to 'Switch 2 Pro Controller' (report len 64). "
+                      "Native mode.", text)
+        self.assertIn("[bridge] native mode stopped.", text)
+        self.assertEqual([seen[0] for seen in live.seen], [{"A"}, {"B", "ZL"}])
+        self.assertEqual(woken, [])                                # it was already talking
+
+    def test_native_usb_wakes_a_controller_that_stays_quiet(self):
+        self.bridge.apply_profile(output="native")
+        _result, text, woken = self.native_usb_run([None] * 6)
+        self.assertEqual(woken, [self.bridge.WAKE_AFTER_MISSES])   # once, not on every miss
+        self.assertIn("woke controller", text)
+
+    def test_native_usb_reads_the_other_report_too(self):
+        import ns2pro
+        live = self.bridge.LIVE = self.FakeLive()
+        pad = ns2pro.VirtualPro()
+        pad.set_state({"X", "GR", "LEFT"}, 0.0, 1.0, -1.0, 0.0)
+        report = bytes(pad.report(ns2pro.REPORT_COMMON))           # what Steam switches it to
+        self.assertEqual(report[0], self.mapping.COMMON_REPORT_ID)
+        self.assertIsNone(self.mapping.parse_any(b"\x02" + bytes(63)))
+        self.assertIsNone(self.mapping.parse_any(b""))
+        self.bridge.apply_profile(output="native")
+        self.native_usb_run([report])
+        buttons, _lx, ly, rx, _ry = live.seen[-1]
+        self.assertEqual(buttons, {"X", "GR", "LEFT"})
+        self.assertEqual((ly, rx), (1.0, -1.0))
+
 
 if __name__ == "__main__":
     unittest.main()

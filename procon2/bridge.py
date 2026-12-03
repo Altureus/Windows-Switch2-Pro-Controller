@@ -14,6 +14,11 @@ away the pad just reads neutral, then input resumes automatically with no need t
 touch Dolphin. (As a last resort, if the pad driver itself dies, the bridge
 recreates it and tells you to hit Refresh in Dolphin.)
 
+NATIVE MODE (OUTPUT = "native"): no Xbox pad is made. On a cable the controller
+is already a real Switch 2 Pro Controller to Windows, so the bridge only wakes it
+if nothing else has (it boots asleep) and reads along for the control panel's
+Tester. Programs that know the controller, such as Steam, talk to it directly.
+
 Usage
 -----
   python procon2/bridge.py                 # run the bridge
@@ -45,16 +50,20 @@ from vigem import X360Pad  # noqa: E402
 BUTTON_TO_XUSB, TRIGGERS_LEFT, TRIGGERS_RIGHT = remap.compile_mapping(remap.DEFAULT_MAPPING)
 RUMBLE = True          # forward game rumble to the controller's haptics
 LIVE = None            # livestate.Writer: tells the control panel what is being pressed
+OUTPUT = "xbox"        # what games see: "xbox" (ViGEmBus pad) or "native" (the controller)
 
 
-def apply_profile(button_map=None, deadzone=None, rumble=None):
+def apply_profile(button_map=None, deadzone=None, rumble=None, output=None):
     """Apply the user's saved controller profile (call BEFORE run()).
 
     button_map: a remap.py mapping {switch_button: target}; deadzone: 0..0.30 stick
-    dead zone; rumble: False to stop forwarding rumble. None leaves a value alone.
+    dead zone; rumble: False to stop forwarding rumble; output: "xbox" or "native".
+    None leaves a value alone.
     BUTTON_TO_XUSB is updated in place because ble_bridge.py shares it.
     """
-    global TRIGGERS_LEFT, TRIGGERS_RIGHT, RUMBLE
+    global TRIGGERS_LEFT, TRIGGERS_RIGHT, RUMBLE, OUTPUT
+    if output in ("xbox", "native"):
+        OUTPUT = output
     if button_map is not None:
         buttons, TRIGGERS_LEFT, TRIGGERS_RIGHT = remap.compile_mapping(button_map)
         BUTTON_TO_XUSB.clear()
@@ -68,6 +77,7 @@ RECONNECT_WAIT = 0.5   # seconds between reconnect attempts
 READ_TIMEOUT_MS = 200  # per-report read timeout (returns instantly on data)
 MAX_MISSES = 8         # consecutive timeouts (~1.6 s) before re-attaching
 RECREATE_AFTER = 250   # consecutive feed failures (~1 s) before recreating pad
+WAKE_AFTER_MISSES = 3  # native mode: quiet this long (~0.6 s) after attaching -> wake it
 
 
 def publish(buttons, lx, ly, rx, ry):
@@ -140,7 +150,122 @@ def _sync_dolphin_slot(slot, port="GCPad1"):
         pass
 
 
+def run_native(debug=False, debug_hz=10.0, stop_when=None):
+    """Native mode on a cable: leave the controller to Windows, wake it if nobody
+    else has, and read along so the control panel's Tester can show it."""
+    print("[bridge] native mode: Windows uses the controller on the cable as it is.")
+    print("[bridge] No virtual pad is made. Programs that know the Switch 2 Pro "
+          "Controller read it directly.")
+    dbg_interval = 1.0 / debug_hz if debug_hz > 0 else 0
+    last_dbg = 0.0
+    attached = False
+    total_frames = fps_frames = 0
+    t_fps = time.time()
+
+    def away():
+        if LIVE is not None:
+            try:
+                LIVE.clear()
+            except Exception:
+                pass
+
+    result = "quit"
+    try:
+        while True:
+            try:
+                if stop_when and stop_when():
+                    result = "switch"
+                    break
+                try:
+                    dev = hid.find_device()
+                except Exception:
+                    dev = None
+                h = None
+                if dev:
+                    try:
+                        h = hid.open_for_read(dev["path"], write=False)
+                    except Exception:
+                        h = None
+                if not h:
+                    if attached:
+                        print("[bridge] controller away -- waiting for it...")
+                        attached = False
+                        away()
+                    time.sleep(RECONNECT_WAIT)
+                    continue
+
+                in_len = dev["in_len"] or mapping.REPORT_LEN
+                if not attached:
+                    name = (dev["product"] or "").strip() or "Pro Controller 2"
+                    print(f"[bridge] attached to '{name}' (report len {in_len}). Native mode.")
+                    attached = True
+                misses = 0
+                heard = woke = False
+                while True:
+                    if stop_when and stop_when():
+                        break
+                    try:
+                        rep = hid.read_report(h, in_len, READ_TIMEOUT_MS)
+                    except Exception:
+                        rep = None
+                    if rep is None:
+                        misses += 1
+                        if not heard and not woke and misses >= WAKE_AFTER_MISSES:
+                            woke = True          # asleep, and no game has woken it
+                            try:
+                                if winusb.wake():
+                                    print("[bridge] woke controller (WinUSB) -- "
+                                          "HID output started.")
+                            except Exception:
+                                pass
+                        if misses >= MAX_MISSES:
+                            break
+                        continue
+                    misses = 0
+                    heard = True
+                    state = mapping.parse_any(rep)
+                    if state is None:
+                        continue
+                    publish(state.buttons, state.lx, state.ly, state.rx, state.ry)
+                    total_frames += 1
+                    fps_frames += 1
+                    now = time.time()
+                    if debug and dbg_interval and (now - last_dbg) >= dbg_interval:
+                        last_dbg = now
+                        print(f"  {state}")
+                    if (now - t_fps) >= 5.0:
+                        if not debug:
+                            print(f"[bridge] live: {fps_frames / (now - t_fps):5.0f} "
+                                  f"reports/s ({total_frames} total)")
+                        t_fps = now
+                        fps_frames = 0
+                try:
+                    hid.close(h)
+                except Exception:
+                    pass
+                if stop_when and stop_when():
+                    result = "switch"
+                    break
+                if not heard:
+                    time.sleep(RECONNECT_WAIT)
+            except KeyboardInterrupt:
+                raise
+            except Exception as e:
+                print(f"[bridge] recovered from unexpected error: {type(e).__name__}: {e}")
+                attached = False
+                time.sleep(RECONNECT_WAIT)
+    except KeyboardInterrupt:
+        print("\n[bridge] stopping (Ctrl+C).")
+        result = "quit"
+    finally:
+        away()
+        print("[bridge] native mode stopped.")
+    return result
+
+
 def run(debug=False, debug_hz=10.0, dolphin_sync=True, stop_when=None):
+    if OUTPUT == "native":
+        return run_native(debug=debug, debug_hz=debug_hz, stop_when=stop_when)
     print("[bridge] creating virtual Xbox 360 pad via ViGEmBus...")
     xi = xinput.load()
     before = xinput.connected_slots(xi)
@@ -344,7 +469,11 @@ def main():
                     help="debug print rate per second (default 10)")
     ap.add_argument("--no-dolphin-sync", action="store_true",
                     help="don't auto-point Dolphin's Port 1 at this session's XInput slot")
+    ap.add_argument("--native", action="store_true",
+                    help="native mode: make no Xbox pad, leave the controller to Windows")
     args = ap.parse_args()
+    if args.native:
+        apply_profile(output="native")
     run(debug=args.debug, debug_hz=args.debug_hz, dolphin_sync=not args.no_dolphin_sync)
 
 

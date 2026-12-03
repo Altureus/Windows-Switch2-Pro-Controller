@@ -106,29 +106,23 @@ jobs:
 
       - name: Install the usbip-win2 driver
         shell: pwsh
-        env:
-          GH_TOKEN: ${{ github.token }}
         run: |
-          gh release download v.0.9.8.0 --repo vadimgrn/usbip-win2 --dir usbip-dl
-          if ($LASTEXITCODE -ne 0) { throw "could not download usbip-win2" }
-          Get-ChildItem usbip-dl | ForEach-Object { "{0}  {1,12:N0}  {2}" -f (Get-FileHash $_.FullName -Algorithm SHA256).Hash, $_.Length, $_.Name }
-          $setup = Get-ChildItem usbip-dl -Filter *.exe | Where-Object { $_.Name -match 'x64' } | Select-Object -First 1
-          if (-not $setup) { $setup = Get-ChildItem usbip-dl -Filter *.exe | Select-Object -First 1 }
-          if (-not $setup) { throw "no installer among the release files" }
-          $signature = Get-AuthenticodeSignature $setup.FullName
+          # the app's own download: the pinned release, checked against its SHA-256
+          $setup = python -c "import sys; sys.path.insert(0, 'procon2'); import native; print(native.download_driver('usbip-dl'))"
+          if ($LASTEXITCODE -ne 0 -or -not $setup) { throw "could not download usbip-win2" }
+          $setup = (Resolve-Path $setup).Path
+          "downloaded and checked: $setup"
+          $signature = Get-AuthenticodeSignature $setup
           "signature: $($signature.Status), $($signature.SignerCertificate.Subject)"
           if ($signature.Status -ne 'Valid') { throw "the installer's signature is not valid" }
           $log = Join-Path $PWD usbip-install.log
-          $p = Start-Process $setup.FullName -ArgumentList '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', "/LOG=$log" -Wait -PassThru
+          $p = Start-Process $setup -ArgumentList '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', "/LOG=$log" -Wait -PassThru
           "installer exit code: $($p.ExitCode)"
-          if (Test-Path $log) { Get-Content $log -Tail 40 }
+          if (Test-Path $log) { Get-Content $log -Tail 12 }
           $usbip = Join-Path $env:ProgramFiles 'USBip\usbip.exe'
           if (-not (Test-Path $usbip)) { throw "usbip.exe was not installed" }
           & $usbip --version
-          & $usbip --help
-          & $usbip attach --help
-          & $usbip port
           exit 0
 
       - name: Plug the virtual controller in and check Windows sees it
-        run: python tools/check_native.py --trace --experiments
+        run: python tools/check_native.py --trace

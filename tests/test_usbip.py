@@ -134,6 +134,15 @@ class ListAndImportTests(ServerCase):
             self.client.read_in(1, timeout=2)
 
 
+class CloseTests(unittest.TestCase):
+    def test_the_port_is_free_as_soon_as_the_server_is_closed(self):
+        server = usbip.Server(Gadget(), port=0).start()
+        port = server.port
+        server.close()
+        again = usbip.Server(Gadget(), port=port).start()     # OSError if still taken
+        again.close()
+
+
 class ControlTests(ServerCase):
     def setUp(self):
         super().setUp()
