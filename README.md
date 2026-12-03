@@ -148,11 +148,14 @@ switches to *native mode*: no Xbox pad is made, and Windows sees a Switch 2 Pro 
   sticks, motion and battery come from the real controller; rumble, the player lights and
   the features a game switches on go back to it.
 
-Programs that know the Switch 2 Pro Controller (SDL 3 has a driver for it, which Steam and
-many emulators build on) can then use it with its own button names, the extra buttons (GL,
-GR, C) and motion. Games that only take Xbox controllers will not see it: use Steam Input for
-those, or stay in Xbox mode. The Mapping page's button layout and dead zone apply in Xbox
-mode only, because native mode passes the controller through as it is.
+Programs that know the Switch 2 Pro Controller can then use it with its own button names,
+the extra buttons (GL, GR, C) and motion. **Today that mostly means Steam.** SDL 3, which
+many games and emulators read controllers with, has a driver for this controller, but the
+standard SDL 3 download for Windows is built without it (the driver needs libusb), so most
+SDL games see only a plain joystick. Games that only take Xbox controllers do not see it at
+all. For both kinds use Steam Input, or stay in Xbox mode. The Mapping page's button layout
+and dead zone apply in Xbox mode only, because native mode passes the controller through as
+it is.
 
 **The driver.** Native mode over Bluetooth needs **usbip-win2** (free, BSD-2-Clause, a signed
 kernel driver). The app notices when it is missing, and its **Install driver** button
@@ -164,7 +167,11 @@ does not need ViGEmBus.
 **What has been checked, and what has not.** On a Windows build machine with the real
 usbip-win2 driver and no controller, Windows lists the virtual controller as a HID game
 controller plus a WinUSB interface, its reports arrive 250 times a second, and rumble and
-commands go through (`tools/check_native.py`, which CI runs on every push). It has **not yet
+commands go through (`tools/check_native.py`, which CI runs on every push). SDL 3.4.22 built
+with libusb, and so with its Switch 2 driver, takes the virtual controller as a Switch Pro
+gamepad: it runs its whole set-up sequence, reads the buttons, sticks, triggers and rear
+buttons correctly, finds the motion sensors, and its rumble and player light arrive
+(`tools/check_sdl.py`; CI runs it when the workflow is started by hand). It has **not yet
 been tried with a real controller, with Steam or in a game**, which is why it is marked beta
 and Xbox mode stays the default.
 
@@ -189,6 +196,7 @@ python tools\profile_ui.py              # times the window, each page and each k
 build_exe.bat                            # dist\Switch2ProBridge.exe (PyInstaller)
 python tools\check_exe.py                # runs the built exe's own self-test
 python tools\check_native.py             # native mode end to end (needs the usbip-win2 driver)
+python tools\check_sdl.py SDL3.dll       # what SDL 3 makes of the virtual controller
 iscc installer\Switch2ProBridge.iss      # dist\Switch2ProBridge-Setup-x.y.z.exe (Inno Setup 6)
 ```
 
