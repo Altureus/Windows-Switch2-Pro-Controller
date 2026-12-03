@@ -6,6 +6,10 @@ launch.py -- one entry point that auto-picks USB or Bluetooth AND hot-switches.
   python procon2/launch.py --usb        # force the wired USB bridge (no switching)
   python procon2/launch.py --bluetooth  # force the wireless (BLE) bridge (no switching)
   python procon2/launch.py --debug      # pass --debug through to the USB bridge
+  python procon2/launch.py --no-profile # ignore the saved button mapping / dead zone / rumble
+
+The button mapping, stick dead zone and rumble on/off chosen in the control panel
+(saved in %APPDATA%\Switch2ProBridge\settings.json) are applied on start.
 
 Auto mode runs the wired bridge whenever the USB cable is connected and the
 wireless bridge otherwise -- and it SWITCHES LIVE when you plug or unplug the
@@ -46,6 +50,27 @@ def _usb_present_cached():
         _usb_cache["t"] = now
         _usb_cache["v"] = _usb_present()
     return _usb_cache["v"]
+
+
+def _apply_profile(config=None):
+    """Apply the saved controller profile (button mapping, dead zone, rumble)."""
+    try:
+        import bridge
+        import remap
+        import settings
+        s = settings.load(config)
+        bridge.apply_profile(button_map=s["mapping"], deadzone=s["deadzone"], rumble=s["rumble"])
+        notes = []
+        if remap.preset_name(s["mapping"]) != "labels":
+            notes.append(f"button layout: {remap.preset_name(s['mapping'])}")
+        if abs(s["deadzone"] - remap.DEFAULT_DEADZONE) > 1e-6:
+            notes.append(f"dead zone {s['deadzone'] * 100:.0f}%")
+        if not s["rumble"]:
+            notes.append("rumble off")
+        if notes:
+            print("[launch] profile: " + ", ".join(notes) + ".")
+    except Exception as e:
+        print(f"[launch] (saved profile not applied: {type(e).__name__}: {e})")
 
 
 def _run_usb(debug, stop_when=None):
@@ -93,11 +118,18 @@ def main():
                     help="force the wireless Bluetooth bridge")
     ap.add_argument("--debug", action="store_true",
                     help="pass --debug to the USB bridge (print parsed state)")
+    ap.add_argument("--config", metavar="FILE",
+                    help="settings file to read the controller profile from "
+                         "(default: the control panel's saved settings)")
+    ap.add_argument("--no-profile", action="store_true",
+                    help="ignore the saved button mapping / dead zone / rumble choice")
     args = ap.parse_args()
 
     if args.usb and args.bluetooth:
         print("[launch] pick one of --usb / --bluetooth, not both.")
         return
+    if not args.no_profile:
+        _apply_profile(args.config)
     try:
         if args.usb:
             _run_usb(args.debug)

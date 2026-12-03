@@ -33,35 +33,35 @@ import mapping      # noqa: E402
 import xinput       # noqa: E402
 import winusb       # noqa: E402
 import haptics      # noqa: E402
-from vigem import X360Pad, Btn  # noqa: E402
+import remap        # noqa: E402
+from vigem import X360Pad  # noqa: E402
 
-# Nintendo logical button -> Xbox 360 (XUSB) output. ZL/ZR are digital on Switch
-# -> mapped to FULL analog triggers (what GameCube emulation expects). GL/GR (rear
-# paddles) -> Right Shoulder = GameCube Z. The stick-clicks (L3/R3) -> Xbox thumb
-# buttons (joy.cpl buttons 9 and 10). CAPTURE / C have no native X360 slot here.
-BUTTON_TO_XUSB = {
-    "A": Btn.A,
-    "B": Btn.B,
-    "X": Btn.X,
-    "Y": Btn.Y,
-    "UP": Btn.DPAD_UP,
-    "DOWN": Btn.DPAD_DOWN,
-    "LEFT": Btn.DPAD_LEFT,
-    "RIGHT": Btn.DPAD_RIGHT,
-    "L": Btn.LEFT_SHOULDER,
-    "R": Btn.RIGHT_SHOULDER,
-    "MINUS": Btn.BACK,
-    "PLUS": Btn.START,
-    "L3": Btn.LEFT_THUMB,    # left stick click  -> joy.cpl button 9
-    "R3": Btn.RIGHT_THUMB,   # right stick click -> joy.cpl button 10
-    # GL/GR rear paddles -> Right Shoulder, which the Dolphin profile binds to
-    # GameCube Z -- so the paddles act as extra Z buttons (alongside the R bumper).
-    "GL": Btn.RIGHT_SHOULDER,
-    "GR": Btn.RIGHT_SHOULDER,
-    "HOME": Btn.GUIDE,
-}
-TRIGGER_LEFT = "ZL"    # digital -> LT full
-TRIGGER_RIGHT = "ZR"   # digital -> RT full
+# Nintendo logical button -> Xbox 360 (XUSB) output, compiled from a button mapping
+# (see remap.py). The DEFAULT mapping is the hardware-verified one: labels match
+# (A is A), ZL/ZR are digital on Switch -> FULL analog triggers (what GameCube
+# emulation expects), GL/GR (rear paddles) -> Right Shoulder = GameCube Z in the
+# Dolphin profile, stick-clicks (L3/R3) -> Xbox thumb buttons, CAPTURE / C unmapped.
+# apply_profile() swaps in the user's saved mapping before the bridge starts.
+BUTTON_TO_XUSB, TRIGGERS_LEFT, TRIGGERS_RIGHT = remap.compile_mapping(remap.DEFAULT_MAPPING)
+RUMBLE = True          # forward game rumble to the controller's haptics
+
+
+def apply_profile(button_map=None, deadzone=None, rumble=None):
+    """Apply the user's saved controller profile (call BEFORE run()).
+
+    button_map: a remap.py mapping {switch_button: target}; deadzone: 0..0.30 stick
+    dead zone; rumble: False to stop forwarding rumble. None leaves a value alone.
+    BUTTON_TO_XUSB is updated in place because ble_bridge.py shares it.
+    """
+    global TRIGGERS_LEFT, TRIGGERS_RIGHT, RUMBLE
+    if button_map is not None:
+        buttons, TRIGGERS_LEFT, TRIGGERS_RIGHT = remap.compile_mapping(button_map)
+        BUTTON_TO_XUSB.clear()
+        BUTTON_TO_XUSB.update(buttons)
+    if deadzone is not None:
+        mapping.DEADZONE = remap.clean_deadzone(deadzone)
+    if rumble is not None:
+        RUMBLE = bool(rumble)
 
 RECONNECT_WAIT = 0.5   # seconds between reconnect attempts
 READ_TIMEOUT_MS = 200  # per-report read timeout (returns instantly on data)
@@ -75,9 +75,9 @@ def feed(pad, state):
     for nin, xbtn in BUTTON_TO_XUSB.items():
         if nin in btns:
             pad.set_button(xbtn, True)
-    if TRIGGER_LEFT in btns:
+    if not TRIGGERS_LEFT.isdisjoint(btns):
         pad.set_trigger_left(1.0)
-    if TRIGGER_RIGHT in btns:
+    if not TRIGGERS_RIGHT.isdisjoint(btns):
         pad.set_trigger_right(1.0)
     pad.set_stick_left(state.lx, state.ly)
     pad.set_stick_right(state.rx, state.ry)
@@ -272,7 +272,7 @@ def run(debug=False, debug_hz=10.0, dolphin_sync=True, stop_when=None):
                     # Stream safe captured haptic frames at ~80 Hz while active;
                     # keep sending OFF briefly after it stops so the buzz ends cleanly.
                     if (now - last_rumble_send) >= RUMBLE_INTERVAL:
-                        amp = max(pad.rumble)
+                        amp = max(pad.rumble) if RUMBLE else 0
                         if amp > 0:
                             hid.write_report(h, haptics.build_frame(
                                 rumble_cnt, haptics.level_for(amp)))

@@ -20,6 +20,7 @@ import sys
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 LAUNCHER = os.path.join(HERE, "launch.py")   # auto-detect: USB if cabled, else Bluetooth
+GUI = os.path.join(HERE, "gui.py")           # the control panel (tray app)
 LNK_NAME = "Switch 2 Pro Bridge.lnk"
 
 
@@ -44,18 +45,37 @@ def _q(s):
 
 
 def _powershell(command):
+    # CREATE_NO_WINDOW: never flash a console when called from the windowed app
+    flags = 0x08000000 if os.name == "nt" else 0
     return subprocess.run(["powershell", "-NoProfile", "-Command", command],
-                          capture_output=True, text=True)
+                          capture_output=True, text=True, creationflags=flags)
 
 
-def install():
-    pyw, lnk = _pythonw(), _lnk_path()
+def _command(gui=False):
+    """(target, arguments, working_dir) for the login shortcut.
+
+    gui=False: the bare bridge, silently (pythonw launch.py) -- the original behaviour.
+    gui=True:  the control panel hidden in the system tray with the bridge started,
+               so there's a tray icon to see its status and stop it. This is also the
+               only form that works for the packaged .exe (which has no launch.py).
+    """
+    if getattr(sys, "frozen", False):
+        return sys.executable, "--minimized --start", os.path.dirname(sys.executable)
+    if gui:
+        return _pythonw(), f'"{GUI}" --minimized --start', HERE
+    return _pythonw(), f'"{LAUNCHER}"', HERE
+
+
+def install(gui=False):
+    """Create the login shortcut. Returns True on success."""
+    lnk = _lnk_path()
+    target, arguments, workdir = _command(gui)
     ps = (
         "$w = New-Object -ComObject WScript.Shell; "
         f"$s = $w.CreateShortcut('{_q(lnk)}'); "
-        f"$s.TargetPath = '{_q(pyw)}'; "
-        f"$s.Arguments = '\"{_q(LAUNCHER)}\"'; "
-        f"$s.WorkingDirectory = '{_q(HERE)}'; "
+        f"$s.TargetPath = '{_q(target)}'; "
+        f"$s.Arguments = '{_q(arguments)}'; "
+        f"$s.WorkingDirectory = '{_q(workdir)}'; "
         "$s.Description = 'Switch 2 Pro Controller bridge (autostart)'; "
         "$s.Save()"
     )
@@ -63,10 +83,21 @@ def install():
     if r.returncode != 0:
         print("[autostart] failed to create the shortcut:")
         print(r.stderr.strip())
-        return
+        return False
     print(f"[autostart] installed -> {lnk}")
-    print("[autostart] the bridge will now start SILENTLY at every login (no window).")
-    print("[autostart] stop it now:  python autostart.py stop   |  remove:  uninstall")
+    if gui or getattr(sys, "frozen", False):
+        print("[autostart] the app will now start in the system tray at every login.")
+    else:
+        print("[autostart] the bridge will now start SILENTLY at every login (no window).")
+        print("[autostart] stop it now:  python autostart.py stop   |  remove:  uninstall")
+    return True
+
+
+def is_installed():
+    try:
+        return os.path.isfile(_lnk_path())
+    except Exception:
+        return False
 
 
 def uninstall():
@@ -79,8 +110,10 @@ def uninstall():
 
 def _running_pids():
     r = _powershell(
-        "Get-CimInstance Win32_Process -Filter \"Name='pythonw.exe' or Name='python.exe'\""
-        " | Where-Object { $_.CommandLine -like '*launch.py*' -or $_.CommandLine -like '*bridge.py*' }"
+        "Get-CimInstance Win32_Process -Filter \"Name='pythonw.exe' or Name='python.exe'"
+        " or Name='Switch2ProBridge.exe'\""
+        " | Where-Object { $_.CommandLine -like '*launch.py*' -or $_.CommandLine -like '*bridge.py*'"
+        " -or $_.CommandLine -like '*--run-bridge*' }"
         " | ForEach-Object { $_.ProcessId }")
     return [int(x) for x in r.stdout.split() if x.strip().isdigit()]
 

@@ -1,20 +1,26 @@
 #!/usr/bin/env python3
 r"""
-gui.py -- a simple control panel for the Switch 2 Pro Controller bridge.
+gui.py -- the control panel for the Switch 2 Pro Controller bridge.
 
-One window with everything: pick Auto / USB / Bluetooth, Start & Stop the bridge,
-toggle autostart-at-login, install ViGEmBus, and watch the live log. Pure tkinter
-(ships with Python -- no extra packages).
+A small desktop app around the bridge (launch.py), in pure tkinter:
 
-The bridge runs as a child process (launch.py); Stop ends it and the virtual pad
-is removed automatically when that process exits.
+  Home      start / stop, live status (controller, virtual pad, report rate, driver)
+  Mapping   choose which Xbox control every button drives, stick dead zone, rumble
+  Tester    a live diagram of what games receive from the virtual Xbox 360 pad
+  Log       the bridge's activity log (copy / save / clear)
+  Settings  start with Windows, start in the tray, theme, notifications, updates
+  About     version, links, licenses
 
-Closing the window (X) hides it to the system tray and the bridge keeps running.
-Click the tray icon to bring the window back; right-click it and choose Exit to
-quit for real. Bluetooth connects and disconnects are logged with timestamps.
+The bridge runs as a child process; Stop ends it and the virtual pad is removed
+automatically when that process exits. Closing the window (X) hides the app to the
+system tray and the bridge keeps running -- click the tray icon to bring it back,
+right-click it for Start/Stop and Exit. Controller connects and disconnects are
+logged with timestamps (and shown as notifications while the window is hidden).
 
 Run:  pythonw gui.py     (or double-click "Switch 2 Pro.bat")
+      --minimized   start hidden in the tray        --start   start the bridge at once
 """
+import collections
 import ctypes
 import os
 import queue
@@ -24,16 +30,41 @@ import sys
 import threading
 import time
 import tkinter as tk
+import types
+import webbrowser
 from tkinter import ttk
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(HERE)
 sys.path.insert(0, HERE)
 import autostart  # noqa: E402
+import remap  # noqa: E402
+import settings as settings_store  # noqa: E402
+import theme as theming  # noqa: E402
 import tray  # noqa: E402
+import updates  # noqa: E402
+from status import BridgeStatus  # noqa: E402
+from version import (APP_NAME, APP_SHORT, HOMEPAGE, ISSUES, RELEASES,  # noqa: E402
+                     WINDOW_TITLE, __version__)
+from widgets import UI, ScrollPage, TesterView  # noqa: E402
 
 LAUNCH = os.path.join(HERE, "launch.py")
 _CREATE_NO_WINDOW = 0x08000000
+LOG_LIMIT = 4000                      # lines kept in the log
+WARM_DELAY_MS = 350                   # after the window appears, start building the
+WARM_STEP_MS = 40                     # pages not opened yet, one per idle tick
+
+PAGES = (("home", "Home", "home"), ("mapping", "Mapping", "gamepad"),
+         ("tester", "Tester", "pulse"), ("log", "Log", "list"),
+         ("settings", "Settings", "sliders"), ("about", "About", "info"))
+
+MODE_HELP = {
+    "auto": "Uses USB while the cable is plugged in and Bluetooth otherwise. "
+            "Switches live when you plug or unplug.",
+    "usb": "Wired only. Plug the controller in with a USB-C cable.",
+    "bluetooth": "Wireless only. Turn the controller on; the first time, hold the sync "
+                 "button until the lights chase so it pairs with this PC.",
+}
 
 
 def _python():
@@ -46,49 +77,94 @@ def _python():
     return exe
 
 
+def _bundle_dirs():
+    return [d for d in (getattr(sys, "_MEIPASS", None),
+                        os.path.dirname(sys.executable) if getattr(sys, "frozen", False) else None,
+                        ROOT, HERE) if d]
+
+
 def _vigembus_installer():
-    d = os.path.join(ROOT, "drivers")
-    if os.path.isdir(d):
-        for f in sorted(os.listdir(d)):
-            if f.lower().startswith("vigembus") and f.lower().endswith(".exe"):
-                return os.path.join(d, f)
+    for base in _bundle_dirs():
+        d = os.path.join(base, "drivers")
+        if os.path.isdir(d):
+            for f in sorted(os.listdir(d)):
+                if f.lower().startswith("vigembus") and f.lower().endswith(".exe"):
+                    return os.path.join(d, f)
     return None
 
 
 def _icon_path():
     """The window/app icon (.ico), in the repo root or a frozen (PyInstaller) bundle."""
-    for base in (getattr(sys, "_MEIPASS", None), ROOT, HERE):
-        if base:
-            p = os.path.join(base, "Switch2ProController.ico")
-            if os.path.isfile(p):
-                return p
+    for base in _bundle_dirs():
+        p = os.path.join(base, "Switch2ProController.ico")
+        if os.path.isfile(p):
+            return p
     return None
 
 
-# ---- Bluetooth connect / disconnect events --------------------------------
-def conn_event(line):
-    """Classify a bridge output line as a Bluetooth link change.
-
-    Returns ("connected", address), ("disconnected", reason) or None.
-    """
-    m = re.search(r"\[ble-bridge\] connected to ([0-9A-Fa-f:]+)", line)
-    if m:
-        return ("connected", m.group(1))
-    if "[ble-bridge] controller disconnected" in line:
-        return ("disconnected", "controller disconnected")
-    if "[ble-bridge] connection error" in line:
-        return ("disconnected", "connection error")
-    if "[launch] USB cable detected" in line:
-        return ("disconnected", "switched to USB")
-    if "[ble-bridge] stopping" in line:
-        return ("disconnected", "bridge stopping")
+def _notices_path():
+    for base in _bundle_dirs():
+        p = os.path.join(base, "THIRD_PARTY_NOTICES.md")
+        if os.path.isfile(p):
+            return p
     return None
+
+
+def driver_installed():
+    """True / False if we can tell whether the ViGEmBus driver is installed, else None."""
+    try:
+        import winreg
+    except ImportError:
+        return None
+    try:
+        key = winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE,
+                             r"SYSTEM\CurrentControlSet\Services\ViGEmBus")
+        winreg.CloseKey(key)
+        return True
+    except FileNotFoundError:
+        return False
+    except OSError:
+        return None
+
+
+def _make_pad_reader():
+    """A function slot -> XInput state dict (or None), or None if XInput is unavailable."""
+    if os.name != "nt":
+        return None
+    try:
+        import xinput
+        handle = xinput.load()
+    except Exception:
+        return None
+    if not handle:
+        return None
+    return lambda slot: xinput.read_slot(handle, slot)
+
+
+def _set_titlebar(root, dark):
+    """Match the window's title bar to the theme (Windows 10 2004+ / 11)."""
+    if os.name != "nt":
+        return
+    try:
+        from ctypes import wintypes
+        user32, dwm = ctypes.windll.user32, ctypes.windll.dwmapi
+        user32.GetParent.argtypes = [wintypes.HWND]
+        user32.GetParent.restype = wintypes.HWND
+        dwm.DwmSetWindowAttribute.argtypes = [wintypes.HWND, wintypes.DWORD,
+                                              ctypes.c_void_p, wintypes.DWORD]
+        hwnd = user32.GetParent(root.winfo_id()) or root.winfo_id()
+        value = ctypes.c_int(1 if dark else 0)
+        for attr in (20, 19):          # DWMWA_USE_IMMERSIVE_DARK_MODE (new, old id)
+            if dwm.DwmSetWindowAttribute(hwnd, attr, ctypes.byref(value),
+                                         ctypes.sizeof(value)) == 0:
+                break
+    except Exception:
+        pass
 
 
 # ---- remember window size + position --------------------------------------
 def _state_dir():
-    base = os.environ.get("APPDATA") or os.path.expanduser("~")
-    return os.path.join(base, "Switch2ProBridge")
+    return settings_store.app_dir()
 
 
 def _state_path():
@@ -98,13 +174,6 @@ def _state_path():
 def _tray_hint_path():
     """Exists once the 'still running in the tray' notice has been shown."""
     return os.path.join(_state_dir(), "tray_hint_shown")
-
-
-def _make_tray(on_show, on_exit):
-    """The real Windows tray icon, or None if it can't be shown."""
-    icon = tray.TrayIcon("Switch 2 Pro Controller", _icon_path(),
-                         on_show=on_show, on_exit=on_exit)
-    return icon if icon.start() else None
 
 
 def _on_screen(w, h, x, y):
@@ -124,15 +193,16 @@ def _restore_geometry(root):
         with open(_state_path(), encoding="utf-8") as f:
             geo = f.read().strip()
     except Exception:
-        return
+        return False
     m = re.fullmatch(r"(\d+)x(\d+)([+-]\d+)([+-]\d+)", geo)
     if not m:
-        return
+        return False
     w, h, x, y = (int(m.group(i)) for i in range(1, 5))
     try:
         root.geometry(geo if _on_screen(w, h, x, y) else f"{w}x{h}")
+        return True
     except Exception:
-        pass
+        return False
 
 
 def _save_geometry(root):
@@ -149,250 +219,1268 @@ def _save_geometry(root):
         pass
 
 
+def _make_tray(on_command):
+    """The real Windows tray icon, or None if it can't be shown."""
+    icon = tray.TrayIcon(APP_SHORT, _icon_path(), on_command=on_command)
+    return icon if icon.start() else None
+
+
 class App:
-    def __init__(self, root, make_tray=None):
+    def __init__(self, root, make_tray=None, settings_file=None, minimized=False,
+                 autostart_bridge=False, background=True, scale=None, show=True):
         self.root = root
+        root.withdraw()                   # build out of sight, then show the finished window
+        self.settings_file = settings_file
+        self.settings = settings_store.load(settings_file)
+        self.background = background      # False: no worker threads / network (tests)
         self.proc = None
-        self.bt_connected = None      # Bluetooth address while connected, else None
-        self._events = queue.Queue()  # tray-thread -> Tk-thread hand-off
+        self.status = BridgeStatus()
+        self.log_lines = collections.deque(maxlen=LOG_LIMIT)
+        self.problem = None               # "driver_missing" | "bleak_missing" | "steam"
+        self.pending_restart = False      # settings changed while the bridge runs
+        self.update = None                # ("update"|"current"|"error", info)
+        self.update_note = ""
+        self.driver = driver_installed()
+        self.read_pad = None              # slot -> XInput state; made on first use
+        self._pad_reader_tried = False
+        self._events = queue.Queue()      # worker threads / tray -> Tk thread
         self._closing = False
-        root.title("Switch 2 Pro Controller")
+        self._stopping = False
+        self._restart_after_stop = False
+        self._tray_state = None
+        self._banner_key = None
+        self._driver_checked = 0.0
+        self.shell = None
+        self.tray = None
+        self._tester_job = None
+        self._poll_job = None
+        self._warm_job = None
+        self._exit_job = None
+        self._builders = {}
+        self.build_times = {}             # seconds: "theme", "window", then each page
+        self.w = types.SimpleNamespace()
+
+        root.title(WINDOW_TITLE)
         _ico = _icon_path()
         if _ico:
             try:
                 root.iconbitmap(default=_ico)
             except Exception:
                 pass
-        root.minsize(480, 440)
+        if scale is None:
+            try:
+                scale = float(os.environ.get("S2P_SCALE") or root.winfo_fpixels("1i") / 96.0)
+            except Exception:
+                scale = 1.0
+        self.scale = max(1.0, min(3.0, round(scale * 20) / 20.0))
         root.columnconfigure(0, weight=1)
         root.rowconfigure(0, weight=1)
 
-        frm = ttk.Frame(root, padding=12)
-        frm.grid(sticky="nsew")
-        frm.columnconfigure(0, weight=1)   # content column stretches horizontally
-        frm.rowconfigure(10, weight=1)     # the log row stretches vertically
+        # ---- state the widgets bind to (survives a theme rebuild) -----------
+        s = self.settings
+        self.page = tk.StringVar(root, "home")
+        self.mode_var = tk.StringVar(root, s["mode"])
+        self.theme_var = tk.StringVar(root, s["theme"])
+        self.layout_var = tk.StringVar(root, remap.preset_name(s["mapping"]))
+        self.deadzone_var = tk.DoubleVar(root, round(s["deadzone"] * 100))
+        self.bool_vars = {k: tk.BooleanVar(root, s[k]) for k in (
+            "debug", "close_to_tray", "start_minimized", "auto_start_bridge",
+            "notify_connection", "check_updates", "rumble")}
+        self.autostart_var = tk.BooleanVar(root, autostart.is_installed())
 
-        ttk.Label(frm, text="Switch 2 Pro Controller  →  Xbox 360 pad",
-                  font=("Segoe UI", 12, "bold")).grid(row=0, column=0, columnspan=4, sticky="w")
-
-        # Start + live status, side by side at the top (above Connection)
-        top = ttk.Frame(frm)
-        top.grid(row=1, column=0, columnspan=4, sticky="w", pady=(10, 0))
-        self.btn = ttk.Button(top, text="Start", command=self.toggle, width=12)
-        self.btn.grid(row=0, column=0)
-        self.status = ttk.Label(top, text="● Stopped", foreground="gray")
-        self.status.grid(row=0, column=1, padx=(12, 0))
-        self.ctrl = ttk.Label(top, text="Controller: —", foreground="#555")
-        self.ctrl.grid(row=0, column=2, padx=(16, 0))
-
-        ttk.Label(frm, text="Connection:").grid(row=2, column=0, sticky="w", pady=(12, 0))
-
-        # transport choices (under Connection)
-        self.mode = tk.StringVar(value="auto")
-        modes = ttk.Frame(frm)
-        modes.grid(row=3, column=0, columnspan=4, sticky="w", padx=(20, 0), pady=(2, 0))
-        for i, (val, lbl) in enumerate(
-                [("auto", "Auto (USB or Bluetooth)"), ("usb", "USB only"), ("bluetooth", "Bluetooth only")]):
-            ttk.Radiobutton(modes, text=lbl, value=val, variable=self.mode).grid(row=0, column=i, padx=(0, 12))
-
-        self.debug = tk.BooleanVar(value=False)
-        ttk.Checkbutton(frm, text="Debug output (show parsed controller state)",
-                        variable=self.debug).grid(row=4, column=0, columnspan=4, sticky="w", pady=(6, 0))
-
-        self.autostart_var = tk.BooleanVar(value=os.path.isfile(autostart._lnk_path()))
-        ttk.Checkbutton(frm, text="Start automatically at login (runs silently in the background)",
-                        variable=self.autostart_var, command=self.toggle_autostart).grid(
-            row=5, column=0, columnspan=4, sticky="w", pady=(2, 0))
-
-        self.device = ttk.Label(frm, text="Dolphin device:  —", foreground="#555")
-        self.device.grid(row=6, column=0, columnspan=4, sticky="w", pady=(6, 0))
-
-        ttk.Separator(frm, orient="horizontal").grid(
-            row=7, column=0, columnspan=4, sticky="ew", pady=10)
-
-        util = ttk.Frame(frm)
-        util.grid(row=8, column=0, columnspan=4, sticky="w")
-        self.vigem_btn = ttk.Button(util, text="Install ViGEmBus driver", command=self.install_vigembus)
-        self.vigem_btn.grid(row=0, column=0, padx=(0, 6))
-        if not _vigembus_installer():
-            self.vigem_btn.state(["disabled"])
-
-        ttk.Label(frm, text="Log:").grid(row=9, column=0, sticky="w", pady=(10, 2))
-        self.log = tk.Text(frm, width=74, height=14, wrap="word", state="disabled",
-                           font=("Consolas", 9), background="#101418",
-                           foreground="#d6e2ee", relief="flat")
-        self.log.grid(row=10, column=0, columnspan=3, sticky="nsew")
-        sb = ttk.Scrollbar(frm, command=self.log.yview)
-        sb.grid(row=10, column=3, sticky="ns")
-        self.log["yscrollcommand"] = sb.set
-
+        self._build()
+        self._size_window()
         root.protocol("WM_DELETE_WINDOW", self.on_close)
+        root.report_callback_exception = self._on_callback_error
+        root.bind_all("<MouseWheel>", self._on_wheel)
+        root.bind_all("<Button-4>", self._on_wheel)
+        root.bind_all("<Button-5>", self._on_wheel)
+        for seq in ("<MouseWheel>", "<Button-4>", "<Button-5>"):
+            root.unbind_class("TCombobox", seq)      # wheel scrolls the page, not the value
+        root.bind("<FocusIn>", self._on_focus)
 
-        # system tray: X hides the window there; the tray menu's Exit quits
-        self.tray = None
+        # ---- system tray: X hides the window there; its menu has Start/Stop + Exit
         if make_tray:
             try:
-                self.tray = make_tray(lambda: self._events.put("show"),
-                                      lambda: self._events.put("exit"))
+                self.tray = make_tray(lambda key: self._events.put(("tray", key)))
             except Exception as e:
-                self._append(f"[gui] tray icon unavailable ({e}); closing the window will quit.\n")
+                self._log(f"Tray icon unavailable ({e}); closing the window will quit.", "warn")
+        self._refresh()
+
+        self._log(f"{APP_NAME} {__version__} ready.", "app")
+        if self.driver is False:
+            self._log("The ViGEmBus driver is not installed. Install it from the Home page "
+                      "before starting the bridge.", "warn")
+        if self.background:
+            self._run_bg(self._check_stray_bridge)
+            if self.settings["check_updates"]:
+                self.check_updates(manual=False)
+
+        if minimized or self.settings["start_minimized"]:
+            if not self.tray:             # nowhere to hide: start on the taskbar instead
+                root.iconify()
+        elif show:
+            root.deiconify()
+        if autostart_bridge or self.settings["auto_start_bridge"]:
+            root.after(300, self.start)
         self._poll_events()
 
+    # =====================================================================
+    # Building the window
+    # =====================================================================
+    def _build(self):
+        """(Re)build every widget for the current theme. State lives on self, not in widgets."""
+        root = self.root
+        self._cancel_warm()
+        started = time.perf_counter()
+        mode = theming.resolve_mode(self.settings["theme"])
+        self.theme = theming.get_theme(root, mode, self.scale)
+        self.build_times = {"theme": time.perf_counter() - started}
+        self.ui = UI(self.theme)
+        if self.shell is not None:
+            self.shell.destroy()
+        self.w = types.SimpleNamespace(pages={}, combos={})
+        self._banner_key = None
+        c, px = self.theme.c, self.theme.px
+
+        shell = self.shell = tk.Frame(root, bg=c["bg"], bd=0)
+        shell.grid(row=0, column=0, sticky="nsew")
+        shell.columnconfigure(1, weight=1)
+        shell.rowconfigure(0, weight=1)
+
+        self._build_sidebar(shell)
+        content = tk.Frame(shell, bg=c["bg"], bd=0)
+        content.grid(row=0, column=1, sticky="nsew")
+        content.columnconfigure(0, weight=1)
+        content.rowconfigure(1, weight=1)
+        self.w.banners = tk.Frame(content, bg=c["bg"], bd=0)
+        self.w.banners.grid(row=0, column=0, sticky="ew", padx=(px(28), px(28)))
+        self.w.banners.columnconfigure(0, weight=1)
+        stack = tk.Frame(content, bg=c["bg"], bd=0)
+        stack.grid(row=1, column=0, sticky="nsew")
+        stack.columnconfigure(0, weight=1)
+        stack.rowconfigure(0, weight=1)
+
+        # Only the page in view is built now, so the window appears quickly. The others
+        # are built the first time they are opened, or in the background once idle.
+        self.w.stack = stack
+        self._builders = {"home": self._build_home, "mapping": self._build_mapping,
+                          "tester": self._build_tester, "log": self._build_log,
+                          "settings": self._build_settings, "about": self._build_about}
+        self.show_page(self.page.get())
+        root.update_idletasks()
+        _set_titlebar(root, self.theme.mode == "dark")
+        self.build_times["window"] = time.perf_counter() - started
+        if self.background:
+            self._warm_job = root.after(WARM_DELAY_MS, self._warm_next)
+
+    def _ensure_page(self, key):
+        """Build a page if it does not exist yet. True if it was built just now."""
+        if key in self.w.pages:
+            return False
+        started = time.perf_counter()
+        page = self._builders[key](self.w.stack)
+        page.grid(row=0, column=0, sticky="nsew")
+        page.grid_remove()                 # only the current page is mapped
+        self.w.pages[key] = page
+        if key == "log":
+            self._refill_log()
+        self._refresh()                    # fill the new widgets with the current state
+        self.build_times[key] = time.perf_counter() - started
+        return True
+
+    def _warm_next(self):
+        """Build one not-yet-opened page per idle tick, so the first click is instant."""
+        self._warm_job = None
+        if self._closing:
+            return
+        for key, _label, _icon in PAGES:
+            if key not in self.w.pages:
+                self._ensure_page(key)
+                self._warm_job = self.root.after(WARM_STEP_MS, self._warm_next)
+                return
+
+    def _cancel_warm(self):
+        if self._warm_job is not None:
+            try:
+                self.root.after_cancel(self._warm_job)
+            except Exception:
+                pass
+            self._warm_job = None
+
+    def _size_window(self):
+        root, px = self.root, self.theme.px
+        sw, sh = root.winfo_screenwidth(), root.winfo_screenheight()
+        w, h = min(px(1010), sw - px(60)), min(px(720), sh - px(110))
+        root.minsize(min(px(880), w), min(px(560), h))
+        if not _restore_geometry(root):
+            root.geometry(f"{w}x{h}+{max(0, (sw - w) // 2)}+{max(0, (sh - h) // 3)}")
+
+    def _page_header(self, parent, title, subtitle):
+        ui, px = self.ui, self.theme.px
+        ui.label(parent, title, "title", surface="bg").pack(anchor="w")
+        ui.label(parent, subtitle, "body", "muted", surface="bg").pack(
+            anchor="w", pady=(px(2), px(16)))
+
+    def _card(self, parent, title=None, description=None, pad=18, gap=14):
+        ui, px = self.ui, self.theme.px
+        card = ui.card(parent, pad)
+        card.pack(fill="x", pady=(0, px(gap)))
+        if title:
+            ui.label(card, title, "heading").pack(anchor="w")
+        if description:
+            ui.label(card, description, "small", "muted", wraplength=px(600)).pack(
+                anchor="w", pady=(px(2), 0))
+        return card
+
+    # ---- sidebar ---------------------------------------------------------
+    def _build_sidebar(self, shell):
+        ui, c, px = self.ui, self.theme.c, self.theme.px
+        side = tk.Frame(shell, bg=c["side"], bd=0, width=px(214))
+        side.grid(row=0, column=0, sticky="ns")
+        side.grid_propagate(False)
+        side.columnconfigure(0, weight=1)
+        side.rowconfigure(2, weight=1)
+
+        brand = ui.frame(side, "side")
+        brand.grid(row=0, column=0, sticky="ew", padx=px(16), pady=(px(20), px(18)))
+        ui.icon(brand, "logo", "side").grid(row=0, column=0, rowspan=2, padx=(0, px(10)))
+        ui.label(brand, "Switch 2 Pro", "bold", surface="side").grid(row=0, column=1, sticky="sw")
+        ui.label(brand, "Controller Bridge", "tiny", "muted", surface="side").grid(
+            row=1, column=1, sticky="nw")
+
+        nav = ui.frame(side, "side")
+        nav.grid(row=1, column=0, sticky="ew", padx=px(10))
+        nav.columnconfigure(0, weight=1)
+        for i, (key, label, icon) in enumerate(PAGES):
+            ttk.Radiobutton(
+                nav, text="  " + label, value=key, variable=self.page, style="Nav.TRadiobutton",
+                image=self.theme.nav_icon(icon), compound="left",
+                takefocus=False, command=lambda k=key: self.show_page(k)).grid(
+                row=i, column=0, sticky="ew", pady=px(1))
+
+        foot = ui.frame(side, "side")
+        foot.grid(row=3, column=0, sticky="ew", padx=px(16), pady=px(16))
+        self.w.side_dot = ui.icon(foot, "dot_gray", "side")
+        self.w.side_dot.grid(row=0, column=0, padx=(0, px(6)))
+        self.w.side_status = ui.label(foot, "Stopped", "small", "muted", surface="side")
+        self.w.side_status.grid(row=0, column=1, sticky="w")
+        ui.label(foot, f"Version {__version__}", "tiny", "faint", surface="side").grid(
+            row=1, column=0, columnspan=2, sticky="w", pady=(px(6), 0))
+
+    # ---- Home ------------------------------------------------------------
+    def _build_home(self, parent):
+        ui, px, w = self.ui, self.theme.px, self.w
+        page = ScrollPage(parent, self.theme)
+        body = page.body
+        self._page_header(body, "Home", "Use your Switch 2 Pro Controller as an Xbox 360 "
+                                        "controller in any PC game.")
+
+        hero = ui.card(body, 20)
+        hero.pack(fill="x", pady=(0, px(14)))
+        hero.columnconfigure(1, weight=1)
+        w.orb = ui.icon(hero, "orb_gray")
+        w.orb.grid(row=0, column=0, rowspan=2, padx=(0, px(16)))
+        w.hero_title = ui.label(hero, "", "big")
+        w.hero_title.grid(row=0, column=1, sticky="sw")
+        w.hero_sub = ui.label(hero, "", "body", "muted", wraplength=px(430))
+        w.hero_sub.grid(row=1, column=1, sticky="nw", pady=(px(2), 0))
+        w.hero_btn = ui.button(hero, "Start", self.toggle, "Hero", icon="i_play_on")
+        w.hero_btn.grid(row=0, column=2, rowspan=2, padx=(px(16), 0))
+
+        tiles = ui.frame(body, "bg")
+        tiles.pack(fill="x", pady=(0, px(14)))
+        w.tiles = {}
+        for i, (key, caption) in enumerate((("controller", "CONTROLLER"), ("pad", "VIRTUAL PAD"),
+                                            ("rate", "REPORT RATE"), ("driver", "DRIVER"))):
+            tiles.columnconfigure(i, weight=1, uniform="tiles")
+            tile = ui.card(tiles, 14)
+            tile.grid(row=0, column=i, sticky="nsew", padx=(0 if i == 0 else px(12), 0))
+            ui.label(tile, caption, "caps", "faint").pack(anchor="w")
+            value = ui.label(tile, "—", "heading")
+            value.pack(anchor="w", pady=(px(6), 0))
+            sub = ui.label(tile, "", "tiny", "muted")
+            sub.pack(anchor="w", pady=(px(1), 0))
+            w.tiles[key] = (value, sub)
+
+        conn = self._card(body, "Connection")
+        seg = ui.segmented(conn, self.mode_var, [("auto", "Automatic"), ("usb", "USB only"),
+                                                 ("bluetooth", "Bluetooth only")],
+                           self._on_mode)
+        seg.pack(anchor="w", pady=(px(10), px(8)))
+        w.mode_help = ui.label(conn, "", "small", "muted", wraplength=px(600))
+        w.mode_help.pack(anchor="w")
+
+        guide = self._card(body, "Using it in games", gap=0)
+        w.guide = ui.label(guide, "", "small", "muted", wraplength=px(600))
+        w.guide.pack(anchor="w", pady=(px(4), 0))
+        w.copy_device = ui.button(guide, "Copy device name", self._copy_device, "Plain",
+                                  icon="i_copy_text")
+        w.copy_device.pack(anchor="w", pady=(px(10), 0))
+        return page
+
+    # ---- Mapping ---------------------------------------------------------
+    def _build_mapping(self, parent):
+        ui, px, w = self.ui, self.theme.px, self.w
+        page = ScrollPage(parent, self.theme)
+        body = page.body
+        self._page_header(body, "Mapping", "Choose which Xbox control each button on your "
+                                           "controller drives.")
+
+        layout = ui.card(body)
+        layout.pack(fill="x", pady=(0, px(14)))
+        layout.columnconfigure(0, weight=1)
+        ui.label(layout, "Face button layout", "heading").grid(row=0, column=0, sticky="w")
+        ui.label(layout, "Match labels: pressing A sends A.  Match positions: the bottom "
+                         "button sends Xbox A, like on an Xbox controller.",
+                 "small", "muted", wraplength=px(600)).grid(row=1, column=0, columnspan=2,
+                                                           sticky="w", pady=(px(2), px(10)))
+        ui.segmented(layout, self.layout_var,
+                     [("labels", "Match labels"), ("positions", "Match positions"),
+                      ("custom", "Custom")], self._on_layout).grid(row=2, column=0, sticky="w")
+        ui.button(layout, "Reset to defaults", self.reset_mapping, "Plain",
+                  icon="i_refresh_text").grid(row=2, column=1, sticky="e")
+
+        grid_card = self._card(body, "Buttons")
+        grid = ui.frame(grid_card)
+        grid.pack(fill="x", pady=(px(10), 0))
+        self._target_labels = [remap.TARGETS[k][0] for k in remap.TARGETS]
+        self._target_by_label = {remap.TARGETS[k][0]: k for k in remap.TARGETS}
+        per_col = 7
+        for i, name in enumerate(remap.SWITCH_BUTTONS):
+            col, row = divmod(i, per_col)
+            grid.columnconfigure(col * 2 + 1, weight=1, uniform="map")
+            ui.label(grid, remap.SWITCH_LABELS[name], "body").grid(
+                row=row, column=col * 2, sticky="w",
+                padx=(0 if col == 0 else px(18), px(8)), pady=px(4))
+            box = ui.combo(grid, self._target_labels, width=16)
+            box.grid(row=row, column=col * 2 + 1, sticky="ew", pady=px(4))
+            box.bind("<<ComboboxSelected>>", lambda e, n=name: self._on_map(n), add="+")
+            w.combos[name] = box
+
+        feel = ui.card(body)
+        feel.pack(fill="x")
+        feel.columnconfigure(0, weight=1, uniform="feel")
+        feel.columnconfigure(1, weight=1, uniform="feel")
+        left = ui.frame(feel)
+        left.grid(row=0, column=0, sticky="nsew", padx=(0, px(18)))
+        head = ui.frame(left)
+        head.pack(fill="x")
+        ui.label(head, "Stick dead zone", "heading").pack(side="left")
+        w.deadzone_value = ui.label(head, "", "bold", "accent")
+        w.deadzone_value.pack(side="right")
+        ui.label(left, "How far a stick must move before it registers. Raise it if the "
+                       "camera or character drifts.", "small", "muted",
+                 wraplength=px(290)).pack(anchor="w", pady=(px(2), px(8)))
+        scale = ttk.Scale(left, from_=0, to=remap.MAX_DEADZONE * 100, variable=self.deadzone_var,
+                          command=self._on_deadzone_drag, takefocus=False)
+        scale.pack(fill="x")
+        scale.bind("<ButtonRelease-1>", lambda e: self._on_deadzone_done())
+        right = ui.frame(feel)
+        right.grid(row=0, column=1, sticky="nsew", padx=(px(18), 0))
+        head = ui.frame(right)
+        head.pack(fill="x")
+        ui.label(head, "Rumble", "heading").pack(side="left")
+        ui.switch(head, self.bool_vars["rumble"],
+                  lambda: self._on_bool("rumble")).pack(side="right")
+        ui.label(right, "Pass vibration from games through to the controller.",
+                 "small", "muted", wraplength=px(290)).pack(anchor="w", pady=(px(2), 0))
+        self._sync_mapping_widgets()
+        return page
+
+    # ---- Tester ----------------------------------------------------------
+    def _build_tester(self, parent):
+        ui, px, w = self.ui, self.theme.px, self.w
+        page = ScrollPage(parent, self.theme)
+        body = page.body
+        self._page_header(body, "Tester", "See exactly what games receive from the virtual "
+                                          "Xbox 360 controller.")
+        card = ui.card(body, 20)
+        card.pack(fill="x")
+        head = ui.frame(card)
+        head.pack(fill="x")
+        w.tester_dot = ui.icon(head, "dot_gray")
+        w.tester_dot.pack(side="left", padx=(0, px(6)))
+        w.tester_status = ui.label(head, "", "bold")
+        w.tester_status.pack(side="left")
+        w.tester = TesterView(card, self.theme)
+        w.tester.pack(pady=(px(14), px(6)))
+        ui.label(card, "Press buttons and move the sticks. This shows the output after your "
+                       "mapping and dead zone are applied.", "small", "muted",
+                 wraplength=px(600)).pack(anchor="w", pady=(px(6), 0))
+        return page
+
+    # ---- Log -------------------------------------------------------------
+    def _build_log(self, parent):
+        ui, c, px, w = self.ui, self.theme.c, self.theme.px, self.w
+        page = ui.frame(parent, "bg")
+        inner = ui.frame(page, "bg")
+        inner.pack(fill="both", expand=True, padx=px(28), pady=px(22))
+        self._page_header(inner, "Log", "Everything the bridge reports, newest at the bottom.")
+        card = ui.card(inner, 16)
+        card.pack(fill="both", expand=True)
+        bar = ui.frame(card)
+        bar.pack(fill="x", pady=(0, px(10)))
+        ui.switch(bar, self.bool_vars["debug"], lambda: self._on_bool("debug")).pack(side="left")
+        ui.label(bar, "Detailed controller output", "small", "muted").pack(
+            side="left", padx=(px(8), 0))
+        ui.button(bar, "Clear", self.clear_log, "Ghost", icon="i_trash").pack(side="right")
+        ui.button(bar, "Save…", self.save_log, "Ghost", icon="i_save").pack(side="right")
+        ui.button(bar, "Copy", self.copy_log, "Ghost", icon="i_copy").pack(side="right")
+        box = ttk.Frame(card, style="Inset.TFrame", padding=px(8))
+        box.pack(fill="both", expand=True)
+        box.columnconfigure(0, weight=1)
+        box.rowconfigure(0, weight=1)
+        w.log = tk.Text(box, wrap="word", state="disabled", font=self.theme.font("mono"),
+                        background=c["inset"], foreground=c["log_text"], relief="flat", bd=0,
+                        highlightthickness=0, padx=px(6), pady=px(4), width=20, height=4,
+                        insertbackground=c["text"], selectbackground=c["accent"],
+                        selectforeground=c["on_accent"], spacing1=px(1), spacing3=px(1))
+        w.log.grid(row=0, column=0, sticky="nsew")
+        sb = ttk.Scrollbar(box, orient="vertical", command=w.log.yview,
+                           style="inset.Vertical.TScrollbar")
+        sb.grid(row=0, column=1, sticky="ns", padx=(px(4), 0))
+        w.log["yscrollcommand"] = sb.set
+        for tag, color in (("time", c["faint"]), ("app", c["accent"]), ("ok", c["success"]),
+                           ("warn", c["warning"]), ("err", c["danger"]), ("dim", c["faint"])):
+            w.log.tag_configure(tag, foreground=color)
+        return page
+
+    # ---- Settings --------------------------------------------------------
+    def _build_settings(self, parent):
+        ui, px, w = self.ui, self.theme.px, self.w
+        page = ScrollPage(parent, self.theme)
+        body = page.body
+        self._page_header(body, "Settings", "How the app starts, looks and behaves.")
+
+        card = self._card(body, "Startup")
+        ui.frame(card).pack(pady=px(5))
+        _, right = ui.setting_row(card, "Start with Windows",
+                                  "Open in the system tray with the bridge running every "
+                                  "time you sign in.", first=True)
+        ui.switch(right, self.autostart_var, self._on_autostart).pack()
+        _, right = ui.setting_row(card, "Start the bridge when the app opens",
+                                  "No need to press Start each time.")
+        ui.switch(right, self.bool_vars["auto_start_bridge"],
+                  lambda: self._on_bool("auto_start_bridge")).pack()
+        _, right = ui.setting_row(card, "Open minimized to the tray",
+                                  "Start out of the way; click the tray icon to open the window.")
+        ui.switch(right, self.bool_vars["start_minimized"],
+                  lambda: self._on_bool("start_minimized")).pack()
+
+        card = self._card(body, "Window and notifications")
+        ui.frame(card).pack(pady=px(5))
+        _, right = ui.setting_row(card, "Keep running in the tray when I close the window",
+                                  "The X button hides the window and the bridge keeps working. "
+                                  "Use Exit in the tray menu to quit.", first=True)
+        ui.switch(right, self.bool_vars["close_to_tray"],
+                  lambda: self._on_bool("close_to_tray")).pack()
+        _, right = ui.setting_row(card, "Notify me when the controller connects or disconnects",
+                                  "Shown only while the window is hidden.")
+        ui.switch(right, self.bool_vars["notify_connection"],
+                  lambda: self._on_bool("notify_connection")).pack()
+        _, right = ui.setting_row(card, "Theme", "System follows your Windows app mode.")
+        ui.segmented(right, self.theme_var, [("system", "System"), ("light", "Light"),
+                                             ("dark", "Dark")], self._on_theme).pack()
+
+        card = self._card(body, "Driver")
+        ui.frame(card).pack(pady=px(5))
+        row, right = ui.setting_row(card, "ViGEmBus virtual gamepad driver", "", first=True)
+        w.driver_text = ui.label(row.winfo_children()[0], "", "small", "muted",
+                                 wraplength=px(430))
+        w.driver_text.pack(anchor="w", pady=(px(2), 0))
+        w.driver_btn = ui.button(right, "Install driver", self.install_vigembus, "Plain")
+        w.driver_btn.pack()
+
+        card = self._card(body, "Updates", gap=0)
+        ui.frame(card).pack(pady=px(5))
+        _, right = ui.setting_row(card, "Check for updates automatically",
+                                  "Looks for a newer release on GitHub when the app starts. "
+                                  "Nothing about you or your PC is sent.", first=True)
+        ui.switch(right, self.bool_vars["check_updates"],
+                  lambda: self._on_bool("check_updates")).pack()
+        row, right = ui.setting_row(card, f"You have version {__version__}", "")
+        w.update_text = ui.label(row.winfo_children()[0], "", "small", "muted",
+                                 wraplength=px(430))
+        w.update_text.pack(anchor="w", pady=(px(2), 0))
+        ui.button(right, "Check now", lambda: self.check_updates(manual=True), "Plain",
+                  icon="i_refresh_text").pack()
+        return page
+
+    # ---- About -----------------------------------------------------------
+    def _build_about(self, parent):
+        ui, px = self.ui, self.theme.px
+        page = ScrollPage(parent, self.theme)
+        body = page.body
+        self._page_header(body, "About", "Version, links and licenses.")
+        card = ui.card(body, 22)
+        card.pack(fill="x", pady=(0, px(14)))
+        card.columnconfigure(1, weight=1)
+        ui.icon(card, "logo_big").grid(row=0, column=0, rowspan=3, padx=(0, px(18)), sticky="n")
+        ui.label(card, APP_NAME, "big").grid(row=0, column=1, sticky="w")
+        ui.label(card, f"Version {__version__}", "body", "muted").grid(
+            row=1, column=1, sticky="w", pady=(px(2), px(8)))
+        ui.label(card, "A native Windows bridge that turns the Nintendo Switch 2 Pro Controller "
+                       "into a standard Xbox 360 controller for games and emulators, over USB "
+                       "or Bluetooth, with rumble.", "body", "muted",
+                 wraplength=px(480)).grid(row=2, column=1, sticky="w")
+        links = ui.frame(card)
+        links.grid(row=3, column=1, sticky="w", pady=(px(16), 0))
+        for i, (text, url) in enumerate((("Website", HOMEPAGE), ("Report a problem", ISSUES),
+                                         ("Latest release", RELEASES))):
+            ui.button(links, text, lambda u=url: self._open_url(u), "Plain",
+                      icon="i_external_text").grid(row=0, column=i, padx=(0, px(8)))
+
+        legal = self._card(body, "Licenses and credits", gap=0)
+        ui.label(legal, "Released under the MIT License. Uses the ViGEmBus driver and "
+                        "ViGEmClient by Nefarius Software Solutions, and bleak for Bluetooth. "
+                        "The Bluetooth protocol work builds on CareyScott/switch2controllerpc.",
+                 "small", "muted", wraplength=px(600)).pack(anchor="w", pady=(px(4), px(8)))
+        ui.label(legal, "This is an independent project. It is not affiliated with, endorsed "
+                        "or sponsored by Nintendo or Microsoft. Nintendo Switch is a trademark "
+                        "of Nintendo; Xbox is a trademark of Microsoft.",
+                 "small", "faint", wraplength=px(600)).pack(anchor="w")
+        if _notices_path():
+            ui.button(legal, "Third-party notices", lambda: self._open(_notices_path()),
+                      "Plain").pack(anchor="w", pady=(px(12), 0))
+        return page
+
+    # =====================================================================
+    # Keeping the widgets in sync with the state
+    # =====================================================================
+    def show_page(self, key):
+        if key not in self._builders:
+            key = "home"
+        self.page.set(key)
+        self._ensure_page(key)
+        for name, page in self.w.pages.items():
+            if name == key:
+                page.grid()
+            else:
+                page.grid_remove()
+        if key == "tester":
+            self._tick_tester()
+
+    def running(self):
+        return self.proc is not None and self.proc.poll() is None
+
+    def _state_summary(self):
+        """(state, title, subtitle) for the hero card / tray."""
+        st = self.status
+        if not self.running():
+            return ("stopped", "Bridge is stopped",
+                    "Press Start to create the virtual Xbox 360 controller.")
+        if self._stopping:
+            return ("stopping", "Stopping…", "Removing the virtual controller.")
+        if st.connected:
+            how = "Bluetooth" if st.transport == "bluetooth" else "USB"
+            where = f" on XInput slot {st.slot}" if st.slot is not None else ""
+            return ("connected", "Controller connected",
+                    f"Over {how}. Games see an Xbox 360 controller{where}.")
+        mode = self.mode_var.get()
+        if st.transport == "bluetooth" or mode == "bluetooth":
+            hint = ("Turn the controller on (tap any button). First time: hold the sync "
+                    "button until the lights chase.")
+        elif mode == "usb":
+            hint = "Plug the controller in with a USB-C cable."
+        else:
+            hint = "Plug it in over USB, or turn it on to connect over Bluetooth."
+        return ("waiting", "Waiting for your controller", hint)
+
+    def _refresh(self):
+        """Push the current state into every widget that shows it."""
+        w, c, on = self.w, self.theme.c, self.theme.on
+        state, title, sub = self._state_summary()
+        st = self.status
+        running = state != "stopped"
+        dot = {"stopped": "gray", "stopping": "amber", "waiting": "amber",
+               "connected": "green"}[state]
+        short = {"stopped": "Stopped", "stopping": "Stopping…",
+                 "waiting": "Waiting for controller", "connected": "Connected"}[state]
+
+        if hasattr(w, "hero_title"):
+            w.orb.config(image=on(f"orb_{dot}", "card"))
+            w.hero_title.config(text=title)
+            w.hero_sub.config(text=sub)
+            if running:
+                w.hero_btn.config(text=" Stop", style="card.HeroStop.TButton",
+                                  image=self.theme.button_icon("i_stop_text", "HeroStop"))
+            else:
+                w.hero_btn.config(text=" Start", style="card.Hero.TButton",
+                                  image=self.theme.button_icon("i_play_on", "Hero"))
+            w.hero_btn.state(["disabled"] if state == "stopping" else ["!disabled"])
+
+            value, subl = w.tiles["controller"]
+            if st.connected:
+                value.config(text="Connected", fg=c["success"])
+                subl.config(text="Bluetooth" if st.transport == "bluetooth" else "USB")
+            elif running:
+                value.config(text="Searching…", fg=c["warning"])
+                subl.config(text={"bluetooth": "Bluetooth", "usb": "USB"}.get(
+                    st.transport, "USB or Bluetooth"))
+            else:
+                value.config(text="—", fg=c["text"])
+                subl.config(text="Bridge not running")
+            value, subl = w.tiles["pad"]
+            if st.slot is not None:
+                value.config(text=f"XInput {st.slot}")
+                subl.config(text="Xbox 360 controller")
+            else:
+                value.config(text="—")
+                subl.config(text="Created when you start")
+            value, subl = w.tiles["rate"]
+            if st.connected and st.rate is not None:
+                value.config(text=f"{st.rate:.0f} Hz")
+                subl.config(text="Updates per second")
+            else:
+                value.config(text="—")
+                subl.config(text="Updates per second")
+            value, subl = w.tiles["driver"]
+            if self.driver is True:
+                value.config(text="Ready", fg=c["success"])
+            elif self.driver is False:
+                value.config(text="Not installed", fg=c["danger"])
+            else:
+                value.config(text="Unknown", fg=c["text"])
+            subl.config(text="ViGEmBus")
+
+            w.mode_help.config(text=MODE_HELP[self.mode_var.get()])
+            if st.slot is not None:
+                w.guide.config(text=(
+                    "Steam and most PC games pick the controller up automatically. In Dolphin, "
+                    f"choose XInput/{st.slot}/Gamepad as the device, then click Refresh."))
+                w.copy_device.state(["!disabled"])
+            else:
+                w.guide.config(text=(
+                    "Steam and most PC games pick the controller up automatically. Emulators "
+                    "such as Dolphin list it as an XInput gamepad once the bridge is running."))
+                w.copy_device.state(["disabled"])
+
+        if hasattr(w, "side_status"):
+            w.side_dot.config(image=on(f"dot_{dot}", "side"))
+            w.side_status.config(text=short)
+
+        if hasattr(w, "tester_status"):
+            if state == "connected":
+                w.tester_dot.config(image=on("dot_green", "card"))
+                w.tester_status.config(text="Live")
+            elif running:
+                w.tester_dot.config(image=on("dot_amber", "card"))
+                w.tester_status.config(text="Waiting for your controller")
+            else:
+                w.tester_dot.config(image=on("dot_gray", "card"))
+                w.tester_status.config(text="Start the bridge to test your controller")
+
+        if hasattr(w, "driver_text"):
+            if self.driver is True:
+                w.driver_text.config(text="Installed and ready.", fg=c["success"])
+            elif self.driver is False:
+                w.driver_text.config(text="Not installed. The bridge needs it to create the "
+                                          "virtual controller.", fg=c["danger"])
+            else:
+                w.driver_text.config(text="Required to create the virtual controller.",
+                                     fg=c["muted"])
+            w.driver_btn.config(text="Reinstall driver" if self.driver else "Install driver")
+            w.driver_btn.state(["!disabled"] if _vigembus_installer() else ["disabled"])
+        if hasattr(w, "update_text"):
+            w.update_text.config(text=self.update_note)
+        if hasattr(w, "deadzone_value"):
+            w.deadzone_value.config(text=f"{self.deadzone_var.get():.0f}%")
+
+        self._render_banners()
+        self._sync_tray(short, running)
+
+    def _render_banners(self):
+        """Banners above the page: things the user should act on."""
+        items = []
+        if self.driver is False:
+            items.append(("driver",))
+        if self.problem and self.problem != "driver_missing":
+            items.append(("problem", self.problem))
+        if self.pending_restart and self.running():
+            items.append(("restart",))
+        if self.update and self.update[0] == "update":
+            items.append(("update", self.update[1].get("tag", "")))
+        key = tuple(items)
+        if key == self._banner_key:
+            return
+        self._banner_key = key
+        ui, px, holder = self.ui, self.theme.px, self.w.banners
+        for child in holder.winfo_children():
+            child.destroy()
+        for i, item in enumerate(items):
+            kind = item[0]
+            if kind == "driver":
+                actions = [("Install driver", self.install_vigembus, "Accent")] \
+                    if _vigembus_installer() else []
+                box = ui.banner(holder, "danger", "i_warning_red", "Driver needed",
+                                "Install the ViGEmBus driver once so the app can create the "
+                                "virtual controller.", actions)
+            elif kind == "problem":
+                title, text = {
+                    "bleak_missing": ("Bluetooth support is missing",
+                                      "Run:  python -m pip install bleak   then start again."),
+                    "steam": ("Steam is holding the controller",
+                              "Close Steam (or turn off its Switch controller support), then "
+                              "reconnect."),
+                }.get(item[1], ("Something went wrong", "See the Log page for details."))
+                box = ui.banner(holder, "warning", "i_warning_amber", title, text,
+                                [("Dismiss", self._dismiss_problem, "Ghost")])
+            elif kind == "restart":
+                box = ui.banner(holder, "info", "i_info_accent", "Restart to apply your changes",
+                                "The new settings take effect the next time the bridge starts.",
+                                [("Restart now", self.restart, "Accent")])
+            else:
+                box = ui.banner(holder, "success", "i_check_green",
+                                f"Version {item[1].lstrip('v')} is available",
+                                f"You have {__version__}.",
+                                [("Download", lambda: self._open_url(
+                                    self.update[1].get("url") or RELEASES), "Accent")])
+            box.grid(row=i, column=0, sticky="ew", pady=(px(14) if i == 0 else px(8), 0))
+
+    def _sync_tray(self, short, running):
+        if not self.tray:
+            return
+        state = (short, running)
+        if state == self._tray_state:
+            return
+        self._tray_state = state
         try:
-            if autostart._running_pids():
-                self._append("[gui] Note: a bridge already appears to be running (autostart?). "
-                             "Starting one here too would create a second pad.\n")
+            self.tray.set_tooltip(f"{APP_SHORT} — {short}")
+            self.tray.set_menu([("show", f"Open {APP_SHORT}"), None,
+                                ("toggle", "Stop bridge" if running else "Start bridge"),
+                                None, ("exit", "Exit")])
         except Exception:
             pass
 
-        _restore_geometry(root)
-
-    # ---- bridge process ----------------------------------------------------
+    # =====================================================================
+    # Bridge process
+    # =====================================================================
     def toggle(self):
-        if self.proc and self.proc.poll() is None:
+        if self.running():
             self.stop()
         else:
             self.start()
 
-    def start(self):
+    def _command(self):
         if getattr(sys, "frozen", False):
             cmd = [sys.executable, "--run-bridge"]   # frozen exe relaunches itself as the bridge
         else:
             cmd = [_python(), "-u", LAUNCH]
-        m = self.mode.get()
-        if m == "usb":
+        mode = self.settings["mode"]
+        if mode == "usb":
             cmd.append("--usb")
-        elif m == "bluetooth":
+        elif mode == "bluetooth":
             cmd.append("--bluetooth")
-        if self.debug.get():
+        if self.settings["debug"]:
             cmd.append("--debug")
+        if self.settings_file:
+            cmd += ["--config", self.settings_file]
+        return cmd
+
+    def start(self):
+        if self.running() or self._closing:
+            return
+        cmd = self._command()
         flags = _CREATE_NO_WINDOW if os.name == "nt" else 0
+        self.problem = None
+        self.pending_restart = False
+        self._stopping = False
+        self.status = BridgeStatus()
         try:
             self.proc = subprocess.Popen(
                 cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                 text=True, bufsize=1, cwd=HERE, creationflags=flags)
         except Exception as e:
-            self._append(f"[gui] failed to start: {e}\n")
+            self.proc = None
+            self._log(f"Could not start the bridge: {e}", "err")
+            self._refresh()
             return
-        self.btn.config(text="Stop")
-        self.status.config(text=f"● Running ({m})", foreground="#1a7f37")
-        self.device.config(text="Dolphin device:  —")
-        self._append(f"[gui] started: launch.py {' '.join(cmd[3:])}\n")
+        self._log(f"Bridge started ({self.settings['mode']} mode).", "app")
         threading.Thread(target=self._reader, args=(self.proc,), daemon=True).start()
+        self._refresh()
 
     def stop(self):
         p = self.proc
         if p and p.poll() is None:
-            self._append("[gui] stopping...\n")
+            self._stopping = True
+            self._log("Stopping the bridge…", "app")
             try:
                 p.terminate()
             except Exception:
                 pass
+            self._refresh()
+
+    def restart(self):
+        if self.running():
+            self._restart_after_stop = True
+            self.stop()
+        else:
+            self.start()
 
     def _reader(self, proc):
         try:
             for line in proc.stdout:
-                self.root.after(0, self._on_line, line.rstrip("\n"))
+                self._events.put(("line", proc, line.rstrip("\n")))
         except Exception:
             pass
-        self.root.after(0, self._on_exit)
+        self._events.put(("exit", proc))
 
     def _on_line(self, line):
-        self._append(line + "\n")
-        ev = conn_event(line)
-        if ev:
-            self._on_conn_event(*ev)
-        if "XInput/" in line:
-            frag = line[line.find("XInput/"):].split()[0].rstrip(".<>)")
-            self.device.config(
-                text=f"Dolphin device:  {frag}   (pick this, then click Refresh in Dolphin)")
+        tag = None
+        low = line.lower()
+        if "live:" in line:
+            tag = "dim"
+        elif "error" in low or "failed" in low or "traceback" in low:
+            tag = "err"
+        self._log(line, tag, stamp=bool(line.strip()))
+        events = self.status.feed(line)
+        for ev in events:
+            self._on_status_event(ev)
+        if events or "live:" in line or "[launch] ===" in line:
+            self._refresh()
 
     def _on_exit(self):
-        if self.bt_connected:
-            self._on_conn_event("disconnected", "bridge stopped")
-        self.btn.config(text="Start")
-        self.status.config(text="● Stopped", foreground="gray")
-        self._append("[gui] bridge stopped.\n")
+        for ev in self.status.stopped():
+            self._on_status_event(ev)
+        code = self.proc.poll() if self.proc else None
+        self.proc = None
+        was_stopping, self._stopping = self._stopping, False
+        if was_stopping or code in (0, None):
+            self._log("Bridge stopped.", "app")
+        else:
+            self._log(f"The bridge stopped unexpectedly (exit code {code}). "
+                      "See the lines above for the reason.", "err")
+            if self.driver is False:
+                self.problem = "driver_missing"
+        self.pending_restart = False
+        self._refresh()
+        if self._restart_after_stop and not self._closing:
+            self._restart_after_stop = False
+            self.start()
 
-    # ---- Bluetooth connection log -----------------------------------------
-    def _on_conn_event(self, kind, detail):
-        stamp = time.strftime("%H:%M:%S")
+    def _on_status_event(self, ev):
+        kind = ev[0]
         if kind == "connected":
-            self.bt_connected = detail
-            self._append(f"[gui] {stamp}  Bluetooth controller CONNECTED ({detail})\n")
-            self.ctrl.config(text="Controller: Bluetooth connected", foreground="#1a7f37")
-            self._set_tray_tip("Switch 2 Pro -- Bluetooth connected")
-        elif self.bt_connected:   # ignore repeated errors while still searching
-            self.bt_connected = None
-            self._append(f"[gui] {stamp}  Bluetooth controller DISCONNECTED ({detail})\n")
-            self.ctrl.config(text="Controller: disconnected", foreground="#b35900")
-            self._set_tray_tip("Switch 2 Pro -- controller disconnected")
+            how = "Bluetooth" if ev[1] == "bluetooth" else "USB"
+            self._log(f"Controller CONNECTED over {how} ({ev[2]})", "ok")
+            self._notify("Controller connected", f"Your controller is connected over {how}.")
+        elif kind == "disconnected":
+            how = "Bluetooth" if ev[1] == "bluetooth" else "USB"
+            self._log(f"Controller DISCONNECTED from {how} ({ev[2]})", "warn")
+            if ev[2] not in ("bridge stopped", "bridge stopping", "switched transport",
+                             "switched to USB", "USB cable removed"):
+                self._notify("Controller disconnected",
+                             "The bridge keeps running and reconnects automatically.")
+        elif kind == "problem":
+            self.problem = ev[1]
+            if ev[1] == "driver_missing":
+                self.driver = False
 
-    def _set_tray_tip(self, text):
-        if self.tray:
-            try:
-                self.tray.set_tooltip(text)
-            except Exception:
-                pass
-
-    # ---- autostart ---------------------------------------------------------
-    def toggle_autostart(self):
+    def _notify(self, title, message):
+        if not (self.tray and self.settings["notify_connection"]):
+            return
         try:
-            if self.autostart_var.get():
-                autostart.install()
-                self._append("[gui] autostart enabled (runs the bridge silently at login).\n")
-            else:
-                autostart.uninstall()
-                self._append("[gui] autostart disabled.\n")
-        except Exception as e:
-            self._append(f"[gui] autostart error: {e}\n")
-        self.autostart_var.set(os.path.isfile(autostart._lnk_path()))
+            if self.root.state() == "withdrawn":
+                self.tray.notify(title, message)
+        except Exception:
+            pass
 
-    # ---- utilities ---------------------------------------------------------
+    def _dismiss_problem(self):
+        self.problem = None
+        self._refresh()
+
+    # =====================================================================
+    # Settings
+    # =====================================================================
+    def _save(self, affects_bridge=False):
+        settings_store.save(self.settings, self.settings_file)
+        if affects_bridge and self.running():
+            self.pending_restart = True
+        self._refresh()
+
+    def _on_bool(self, key):
+        self.settings[key] = bool(self.bool_vars[key].get())
+        self._save(affects_bridge=key in ("rumble", "debug"))
+
+    def _on_mode(self):
+        self.settings["mode"] = self.mode_var.get()
+        self._save(affects_bridge=True)
+
+    def _on_theme(self):
+        self.set_theme(self.theme_var.get())
+
+    def set_theme(self, name):
+        if name not in ("system", "dark", "light"):
+            return
+        self.settings["theme"] = name
+        self.theme_var.set(name)
+        settings_store.save(self.settings, self.settings_file)
+        if theming.resolve_mode(name) != self.theme.mode:
+            self._build()
+        else:
+            self._refresh()
+
+    def _sync_mapping_widgets(self):
+        mapping = self.settings["mapping"]
+        for name, box in self.w.combos.items():
+            box.set(remap.TARGETS[mapping[name]][0])
+        self.layout_var.set(remap.preset_name(mapping))
+
+    def _on_map(self, name):
+        key = self._target_by_label.get(self.w.combos[name].get())
+        if key and key != self.settings["mapping"][name]:
+            self.settings["mapping"][name] = key
+            self.layout_var.set(remap.preset_name(self.settings["mapping"]))
+            self._save(affects_bridge=True)
+
+    def _on_layout(self):
+        choice = self.layout_var.get()
+        if choice in remap.PRESETS:
+            self.set_mapping(remap.PRESETS[choice])
+        else:
+            self._sync_mapping_widgets()     # "Custom" is a description, not an action
+
+    def set_mapping(self, mapping):
+        new = remap.clean_mapping(mapping)
+        changed = new != self.settings["mapping"]
+        self.settings["mapping"] = new
+        self._sync_mapping_widgets()
+        if changed:
+            self._save(affects_bridge=True)
+
+    def reset_mapping(self):
+        changed = (self.settings["mapping"] != remap.DEFAULT_MAPPING
+                   or abs(self.settings["deadzone"] - remap.DEFAULT_DEADZONE) > 1e-9
+                   or not self.settings["rumble"])
+        self.settings["mapping"] = dict(remap.DEFAULT_MAPPING)
+        self.settings["deadzone"] = remap.DEFAULT_DEADZONE
+        self.settings["rumble"] = True
+        self.deadzone_var.set(round(remap.DEFAULT_DEADZONE * 100))
+        self.bool_vars["rumble"].set(True)
+        self._sync_mapping_widgets()
+        if changed:
+            self._save(affects_bridge=True)
+
+    def _on_deadzone_drag(self, _value=None):
+        if hasattr(self.w, "deadzone_value"):
+            self.w.deadzone_value.config(text=f"{self.deadzone_var.get():.0f}%")
+
+    def _on_deadzone_done(self):
+        value = remap.clean_deadzone(round(self.deadzone_var.get()) / 100.0)
+        self.deadzone_var.set(round(value * 100))
+        if abs(value - self.settings["deadzone"]) > 1e-9:
+            self.settings["deadzone"] = value
+            self._save(affects_bridge=True)
+
+    # ---- autostart -------------------------------------------------------
+    def _on_autostart(self):
+        want = bool(self.autostart_var.get())
+
+        def work():
+            try:
+                if want:
+                    autostart.install(gui=True)
+                else:
+                    autostart.uninstall()
+                return ("autostart", want, None)
+            except Exception as e:
+                return ("autostart", want, str(e))
+        self._run_bg(work)
+
+    def _on_autostart_done(self, want, error):
+        actual = autostart.is_installed()
+        self.autostart_var.set(actual)
+        if error or actual != want:
+            self._log(f"Could not change the start-with-Windows setting"
+                      f"{': ' + error if error else '.'}", "err")
+        else:
+            self._log("Start with Windows is now " + ("on." if actual else "off."), "app")
+
+    # ---- driver ----------------------------------------------------------
     def install_vigembus(self):
         inst = _vigembus_installer()
         if inst:
+            self._log("Opening the ViGEmBus driver installer…", "app")
             self._open(inst)
+            self._driver_checked = 0.0
+
+    def _on_focus(self, event):
+        """Coming back from the driver installer: re-check without a button press."""
+        if event.widget is not self.root or self.driver is True:
+            return
+        now = time.monotonic()
+        if now - self._driver_checked < 2.0:
+            return
+        self._driver_checked = now
+        state = driver_installed()
+        if state != self.driver:
+            self.driver = state
+            if state:
+                self._log("ViGEmBus driver detected.", "ok")
+                if self.problem == "driver_missing":
+                    self.problem = None
+            self._refresh()
+
+    # ---- updates ---------------------------------------------------------
+    def check_updates(self, manual=False):
+        if manual:
+            self.update_note = "Checking…"
+            self._refresh()
+        self._run_bg(lambda: ("update", updates.check(), manual))
+
+    def _on_update_result(self, result, manual):
+        kind, info = result
+        if kind == "update":
+            self.update = result
+            self.update_note = f"Version {info['tag'].lstrip('v')} is available."
+            self._log(f"Update available: {info['tag']} ({info['url'] or RELEASES})", "app")
+        elif kind == "current":
+            self.update = result
+            self.update_note = "You're up to date."
+        else:
+            self.update_note = "Couldn't check right now. Are you online?" if manual else ""
+        self._refresh()
+
+    # ---- helpers ---------------------------------------------------------
+    def _check_stray_bridge(self):
+        try:
+            pids = autostart._running_pids()
+        except Exception:
+            pids = []
+        return ("stray", pids)
+
+    def _run_bg(self, work):
+        """Run work() off the Tk thread; it returns an event tuple for the queue."""
+        def runner():
+            try:
+                self._events.put(work())
+            except Exception:
+                pass
+        if self.background:
+            threading.Thread(target=runner, daemon=True).start()
+        else:
+            runner()
 
     def _open(self, path):
         try:
             os.startfile(path)  # noqa: S606 (Windows: opens .bat/.exe in its own window)
         except Exception as e:
-            self._append(f"[gui] could not open {os.path.basename(path)}: {e}\n")
+            self._log(f"Could not open {os.path.basename(path)}: {e}", "err")
 
-    # ---- helpers -----------------------------------------------------------
-    def _append(self, text):
-        self.log.config(state="normal")
-        self.log.insert("end", text)
-        self.log.see("end")
-        self.log.config(state="disabled")
+    def _open_url(self, url):
+        try:
+            webbrowser.open(url)
+        except Exception as e:
+            self._log(f"Could not open {url}: {e}", "err")
+
+    def _copy_device(self):
+        if self.status.slot is None:
+            return
+        self._clip(f"XInput/{self.status.slot}/Gamepad")
+        self._log(f"Copied XInput/{self.status.slot}/Gamepad to the clipboard.", "app")
+
+    def _clip(self, text):
+        try:
+            self.root.clipboard_clear()
+            self.root.clipboard_append(text)
+        except Exception:
+            pass
+
+    # =====================================================================
+    # Log
+    # =====================================================================
+    def _log(self, text, tag=None, stamp=True):
+        entry = (time.strftime("%H:%M:%S") if stamp else "", text, tag)
+        self.log_lines.append(entry)
+        self._insert_log([entry])
+
+    def _insert_log(self, entries):
+        log = getattr(self.w, "log", None)
+        if log is None:
+            return
+        at_end = log.yview()[1] >= 0.999
+        log.config(state="normal")
+        for stamp, text, tag in entries:
+            if stamp:
+                log.insert("end", stamp + "  ", ("time",))
+            log.insert("end", text + "\n", (tag,) if tag else ())
+        extra = int(log.index("end-1c").split(".")[0]) - LOG_LIMIT
+        if extra > 0:
+            log.delete("1.0", f"{extra + 1}.0")
+        log.config(state="disabled")
+        if at_end:
+            log.see("end")
+
+    def _refill_log(self):
+        log = getattr(self.w, "log", None)
+        if log is None:
+            return
+        log.config(state="normal")
+        log.delete("1.0", "end")
+        log.config(state="disabled")
+        self._insert_log(list(self.log_lines))
+        log.see("end")
+
+    def log_text(self):
+        return "\n".join((f"{s}  {t}" if s else t) for s, t, _ in self.log_lines) + "\n"
+
+    def copy_log(self):
+        self._clip(self.log_text())
+
+    def clear_log(self):
+        self.log_lines.clear()
+        self._refill_log()
+
+    def save_log(self, path=None):
+        if path is None:
+            from tkinter import filedialog
+            path = filedialog.asksaveasfilename(
+                parent=self.root, title="Save log", defaultextension=".txt",
+                initialfile=time.strftime("switch2pro-log-%Y%m%d-%H%M%S.txt"),
+                filetypes=[("Text file", "*.txt"), ("All files", "*.*")])
+        if not path:
+            return False
+        try:
+            with open(path, "w", encoding="utf-8") as f:
+                f.write(self.log_text())
+            self._log(f"Log saved to {path}", "app")
+            return True
+        except Exception as e:
+            self._log(f"Could not save the log: {e}", "err")
+            return False
+
+    # =====================================================================
+    # Tester
+    # =====================================================================
+    def _tick_tester(self):
+        if self._tester_job is not None:
+            try:
+                self.root.after_cancel(self._tester_job)
+            except Exception:
+                pass
+            self._tester_job = None
+        view = getattr(self.w, "tester", None)
+        if view is None or self._closing or self.page.get() != "tester":
+            return
+        state = None
+        if self.running() and self.status.slot is not None:
+            if self.read_pad is None and not self._pad_reader_tried:
+                self._pad_reader_tried = True
+                self.read_pad = _make_pad_reader()
+            if self.read_pad:
+                try:
+                    state = self.read_pad(self.status.slot)
+                except Exception:
+                    state = None
+        view.set_state(state)
+        self._tester_job = self.root.after(33, self._tick_tester)
+
+    # =====================================================================
+    # Window, tray and shutdown
+    # =====================================================================
+    def _on_wheel(self, event):
+        widget = event.widget
+        if isinstance(widget, str) or self._closing:
+            return                  # e.g. the combobox drop-down list
+        try:
+            if widget.winfo_class() in ("Text", "Listbox"):
+                return
+        except Exception:
+            return
+        if getattr(event, "num", None) == 4:
+            steps = -2
+        elif getattr(event, "num", None) == 5:
+            steps = 2
+        else:
+            steps = -2 if event.delta > 0 else 2
+        page = self.w.pages.get(self.page.get())
+        if isinstance(page, ScrollPage):
+            page.wheel(steps)
+
+    def _on_callback_error(self, exc, val, tb):
+        """A button or timer handler raised: keep running and put it in the Log."""
+        import traceback
+        text = "".join(traceback.format_exception(exc, val, tb))
+        if sys.stderr:                    # None in a --windowed exe
+            print(text, file=sys.stderr)
+        if not self._closing:
+            try:
+                self._log(f"Internal error: {val!r} (please report this)", "err")
+                for line in text.rstrip().splitlines()[-6:]:
+                    self._log("    " + line, "dim", stamp=False)
+            except Exception:
+                pass
+
+    def pump(self):
+        """Handle everything queued by worker threads and the tray (Tk thread only)."""
+        for _ in range(500):              # bounded, so a chatty bridge cannot freeze the UI
+            try:
+                ev = self._events.get_nowait()
+            except queue.Empty:
+                return
+            try:
+                self._handle(ev)
+            except Exception as e:        # one bad event must not stop the queue
+                if not self._closing:
+                    self._log(f"Internal error while handling {ev[0]!r}: {e!r}", "warn")
+            if self._closing:             # the window is gone (tray Exit); stop here
+                return
+
+    def _handle(self, ev):
+        kind = ev[0]
+        if kind == "line":
+            if ev[1] is self.proc:
+                self._on_line(ev[2])
+        elif kind == "exit":
+            if ev[1] is self.proc:
+                self._on_exit()
+        elif kind == "tray":
+            if ev[1] == "show":
+                self.show_window()
+            elif ev[1] == "exit":
+                self.exit_app()
+            elif ev[1] == "toggle":
+                self.toggle()
+        elif kind == "autostart":
+            self._on_autostart_done(ev[1], ev[2])
+        elif kind == "update":
+            self._on_update_result(ev[1], ev[2])
+        elif kind == "stray":
+            if ev[1] and not self.running():
+                self._log("A bridge already appears to be running in the background "
+                          "(an older autostart?). Starting another one here would "
+                          "create a second virtual controller.", "warn")
 
     def _poll_events(self):
-        """Run tray clicks on the Tk thread (Tk isn't thread-safe)."""
-        try:
-            while True:
-                ev = self._events.get_nowait()
-                if ev == "show":
-                    self.show_window()
-                elif ev == "exit":
-                    self.exit_app()
-        except queue.Empty:
-            pass
-        if not self._closing:
-            self.root.after(150, self._poll_events)
+        self._poll_job = None
+        if self._closing:
+            return
+        self.pump()
+        self._poll_job = self.root.after(40, self._poll_events)
+
+    def shutdown_timers(self):
+        """Cancel our repeating timers (before the window is destroyed)."""
+        self._closing = True
+        for job in (self._poll_job, self._tester_job, self._warm_job, self._exit_job):
+            if job is not None:
+                try:
+                    self.root.after_cancel(job)
+                except Exception:
+                    pass
+        self._poll_job = self._tester_job = self._warm_job = self._exit_job = None
 
     def on_close(self):
-        """Window X: hide to the tray (bridge keeps running), or quit if there's no tray."""
-        if not self.tray:
+        """Window X: hide to the tray (bridge keeps running), or quit if that's off."""
+        if not (self.tray and self.settings["close_to_tray"]):
             self.exit_app()
             return
         _save_geometry(self.root)
         self.root.withdraw()
         if not os.path.exists(_tray_hint_path()):
-            running = self.proc is not None and self.proc.poll() is None
             self.tray.notify(
-                "Switch 2 Pro Controller is still running",
-                ("The bridge keeps running in the background. " if running else "")
+                f"{APP_SHORT} is still running",
+                ("The bridge keeps running in the background. " if self.running() else "")
                 + "Click the tray icon to reopen, or right-click it and choose Exit to quit.")
             try:
                 os.makedirs(_state_dir(), exist_ok=True)
@@ -413,16 +1501,40 @@ class App:
         """Quit for real: stop the bridge, remove the tray icon, close the window."""
         if self._closing:
             return
-        self._closing = True
         if self.root.state() != "withdrawn":
             _save_geometry(self.root)
+        self._restart_after_stop = False
         self.stop()
+        self._closing = True
         if self.tray:
             try:
                 self.tray.stop()
             except Exception:
                 pass
-        self.root.after(200, self.root.destroy)
+        self._exit_job = self.root.after(200, self._destroy)
+
+    def _destroy(self):
+        self.shutdown_timers()
+        theming.forget(self.root)
+        self.root.destroy()
+
+
+def _selftest(root, app):
+    """Build every page in both themes and check the files the app ships with; used by
+    CI and `--selftest` (run against the built exe too, where a file can go missing)."""
+    missing = [name for name, found in (
+        ("Switch2ProController.ico", _icon_path()),
+        ("the logo artwork (assets/logo-N.png)", theming.logo_sizes())) if not found]
+    if missing:
+        raise RuntimeError("missing from this build: " + ", ".join(missing))
+    for mode in ("light", "dark"):
+        app.set_theme(mode)
+        for key, _label, _icon in PAGES:
+            app.show_page(key)
+            root.update()
+    app._on_line("[ble-bridge] >>> In Dolphin, choose device  XInput/1/Gamepad  <<<")
+    app._on_line("[ble-bridge] connected to AA:BB:CC:DD:EE:FF.")
+    root.update()
 
 
 def main():
@@ -443,16 +1555,56 @@ def main():
         launch.main()
         return
 
-    root = tk.Tk()
     selftest = "--selftest" in sys.argv
+    if os.name == "nt":
+        try:    # crisp text and correct sizes on scaled displays
+            ctypes.windll.shcore.SetProcessDpiAwareness(1)
+        except Exception:
+            pass
+        try:    # our own taskbar identity (icon + grouping) instead of python's
+            ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID(
+                "Altureus.Switch2ProBridge")
+        except Exception:
+            pass
+
+    if not selftest and not tray.single_instance():
+        tray.signal_running_instance(WINDOW_TITLE)   # already open: bring it forward
+        return
+
     if selftest:
-        root.withdraw()
-    App(root, make_tray=None if selftest else _make_tray)
-    if selftest:
-        root.update()
-        root.destroy()
+        # Never raise here: a --windowed exe answers an unhandled error with a dialog,
+        # which would hang an unattended run. Print the traceback and exit 1 instead.
+        try:
+            import tempfile
+            t0 = time.perf_counter()
+            root = tk.Tk()
+            root.withdraw()
+            with tempfile.TemporaryDirectory() as tmp:     # never touch the user's settings
+                app = App(root, make_tray=None, background=False, show=False,
+                          settings_file=os.path.join(tmp, "settings.json"))
+                root.update()
+                first = dict(app.build_times)
+                print(f"window built in {time.perf_counter() - t0:.2f} s "
+                      f"(theme {first.get('theme', 0):.2f} s, "
+                      f"first page {first.get('home', 0):.2f} s)")
+                opened = []
+                for key, _label, _icon in PAGES[1:]:        # first visit: build + lay out
+                    t1 = time.perf_counter()
+                    app.show_page(key)
+                    root.update()
+                    opened.append(f"{key} {time.perf_counter() - t1:.2f} s")
+                print("first open: " + ", ".join(opened))
+                _selftest(root, app)
+                app._destroy()
+        except Exception:
+            import traceback
+            print("gui selftest FAILED\n" + traceback.format_exc())
+            sys.exit(1)
         print("gui selftest OK")
         return
+    root = tk.Tk()
+    App(root, make_tray=_make_tray, minimized="--minimized" in sys.argv,
+        autostart_bridge="--start" in sys.argv)
     root.mainloop()
 
 
