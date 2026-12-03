@@ -21,6 +21,7 @@ python -m PyInstaller --onefile --windowed --noconfirm --clean ^
   --hidden-import ble_connect --hidden-import mapping --hidden-import mapping_data ^
   --hidden-import hid --hidden-import winusb --hidden-import haptics ^
   --hidden-import vigem --hidden-import xinput --hidden-import autostart ^
+  --hidden-import tray ^
   procon2\gui.py
 echo.
 echo Done.  ->  dist\Switch2ProBridge.exe
