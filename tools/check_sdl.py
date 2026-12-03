@@ -33,6 +33,19 @@ class Guid(C.Structure):
     _fields_ = [("data", C.c_uint8 * 16)]
 
 
+class HidInfo(C.Structure):
+    """SDL_hid_device_info: one entry of SDL's own list of HID devices."""
+
+
+HidInfo._fields_ = [
+    ("path", C.c_char_p), ("vendor_id", C.c_ushort), ("product_id", C.c_ushort),
+    ("serial_number", C.c_wchar_p), ("release_number", C.c_ushort),
+    ("manufacturer_string", C.c_wchar_p), ("product_string", C.c_wchar_p),
+    ("usage_page", C.c_ushort), ("usage", C.c_ushort), ("interface_number", C.c_int),
+    ("interface_class", C.c_int), ("interface_subclass", C.c_int),
+    ("interface_protocol", C.c_int), ("bus_type", C.c_int), ("next", C.POINTER(HidInfo))]
+
+
 def say(text=""):
     print(text, flush=True)
 
@@ -72,6 +85,9 @@ def load(path):
             ("SDL_SetGamepadSensorEnabled", C.c_bool, [C.c_void_p, C.c_int, C.c_bool]),
             ("SDL_GetGamepadSensorData", C.c_bool,
              [C.c_void_p, C.c_int, C.POINTER(C.c_float), C.c_int]),
+            ("SDL_hid_init", C.c_int, []),
+            ("SDL_hid_enumerate", C.POINTER(HidInfo), [C.c_ushort, C.c_ushort]),
+            ("SDL_hid_free_enumeration", None, [C.POINTER(HidInfo)]),
             ("SDL_RumbleGamepad", C.c_bool, [C.c_void_p, C.c_uint16, C.c_uint16, C.c_uint32]),
             ("SDL_SetGamepadPlayerIndex", C.c_bool, [C.c_void_p, C.c_int])):
         function = getattr(sdl, name)
@@ -97,6 +113,96 @@ def pump(sdl, seconds):
     while time.monotonic() < end:
         sdl.SDL_PumpEvents()
         time.sleep(0.02)
+
+
+def what_the_dll_has(path):
+    """SDL's Switch 2 driver exists only in a build with libusb support."""
+    with open(path, "rb") as f:
+        blob = f.read()
+    say(f"\nIn {os.path.basename(path)} ({len(blob):,} bytes):")
+    for label, marker in (("the Switch 2 driver's hint name", b"SDL_JOYSTICK_HIDAPI_SWITCH2"),
+                          ("the Switch (1) driver's hint name", b"SDL_JOYSTICK_HIDAPI_SWITCH\x00"),
+                          ("a libusb library to load", b"libusb-1.0"),
+                          ("libusb calls", b"libusb_claim_interface"),
+                          ("the libusb hint", b"SDL_HIDAPI_LIBUSB")):
+        say(f"  {label}: {'present' if marker in blob else 'NOT present'}")
+
+
+def try_libusb(folder):
+    """Open the virtual controller the way SDL's Switch 2 driver would: through libusb."""
+    path = os.path.join(folder, "libusb-1.0.dll")
+    say("\nThrough libusb directly:")
+    if not os.path.isfile(path):
+        say("  no libusb-1.0.dll next to SDL3.dll")
+        return
+    usb = C.CDLL(path)
+    usb.libusb_init.argtypes = [C.POINTER(C.c_void_p)]
+    usb.libusb_exit.argtypes = [C.c_void_p]
+    usb.libusb_open_device_with_vid_pid.restype = C.c_void_p
+    usb.libusb_open_device_with_vid_pid.argtypes = [C.c_void_p, C.c_uint16, C.c_uint16]
+    usb.libusb_close.argtypes = [C.c_void_p]
+    usb.libusb_error_name.restype = C.c_char_p
+    usb.libusb_error_name.argtypes = [C.c_int]
+    for name in ("libusb_claim_interface", "libusb_release_interface"):
+        getattr(usb, name).argtypes = [C.c_void_p, C.c_int]
+    for name in ("libusb_bulk_transfer", "libusb_interrupt_transfer"):
+        getattr(usb, name).argtypes = [C.c_void_p, C.c_ubyte, C.c_char_p, C.c_int,
+                                       C.POINTER(C.c_int), C.c_uint]
+
+    def outcome(code):
+        return "ok" if code == 0 else text(usb.libusb_error_name(code))
+
+    context = C.c_void_p()
+    code = usb.libusb_init(C.byref(context))
+    if code:
+        say(f"  libusb_init: {outcome(code)}")
+        return
+    handle = usb.libusb_open_device_with_vid_pid(context, ns2pro.VID, ns2pro.PID)
+    say(f"  open 057E:2069: {'ok' if handle else 'no (not found, or no driver libusb can use)'}")
+    if handle:
+        got = C.c_int(0)
+        code = usb.libusb_claim_interface(handle, 0)
+        say(f"  claim interface 0 (HID): {outcome(code)}")
+        if code == 0:
+            buf = C.create_string_buffer(64)
+            code = usb.libusb_interrupt_transfer(handle, 0x81, buf, 64, C.byref(got), 1000)
+            say(f"    read an input report: {outcome(code)}, {got.value} bytes "
+                f"{buf.raw[:8].hex()}")
+            usb.libusb_release_interface(handle, 0)
+        code = usb.libusb_claim_interface(handle, 1)
+        say(f"  claim interface 1 (commands): {outcome(code)}")
+        if code == 0:
+            ask = bytes([0x10, 0x91, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00])    # firmware version
+            code = usb.libusb_bulk_transfer(handle, 0x02, ask, len(ask), C.byref(got), 1000)
+            say(f"    send a command: {outcome(code)}, {got.value} bytes")
+            buf = C.create_string_buffer(64)
+            code = usb.libusb_bulk_transfer(handle, 0x82, buf, 64, C.byref(got), 1000)
+            say(f"    read its answer: {outcome(code)}, {got.value} bytes "
+                f"{buf.raw[:got.value].hex()}")
+            usb.libusb_release_interface(handle, 1)
+        usb.libusb_close(handle)
+    usb.libusb_exit(context)
+
+
+def sdl_hid_list(sdl):
+    """SDL's own HID list says which of its backends found the controller."""
+    say("\nSDL's HID list for 057E:2069:")
+    if sdl.SDL_hid_init() != 0:
+        say(f"  SDL_hid_init failed: {text(sdl.SDL_GetError())}")
+        return
+    first = sdl.SDL_hid_enumerate(ns2pro.VID, ns2pro.PID)
+    entry = first
+    if not entry:
+        say("  nothing")
+    while entry:
+        info = entry.contents
+        say(f"  interface {info.interface_number}, class {info.interface_class}, usage "
+            f"{info.usage_page:#06x}/{info.usage:#04x}, bus {info.bus_type}, "
+            f"'{info.product_string}'")
+        say(f"    path {text(info.path)}")
+        entry = info.next
+    if first:
+        sdl.SDL_hid_free_enumeration(first)
 
 
 def watch_commands(device):
@@ -216,8 +322,11 @@ def main():
         while time.monotonic() < end and not hid.find_device(virtual=True):
             time.sleep(0.25)
         say(f"Windows has the virtual controller: {bool(hid.find_device(virtual=True))}")
+        what_the_dll_has(sys.argv[1])
+        try_libusb(os.path.dirname(os.path.abspath(sys.argv[1])))
         sdl = load(sys.argv[1])
         try:
+            sdl_hid_list(sdl)
             look(sdl, pad)
         finally:
             sdl.SDL_Quit()
