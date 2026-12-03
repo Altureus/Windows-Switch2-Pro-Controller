@@ -68,6 +68,7 @@ and its sdist runs an interactive driver installer, so we bundle just its
 | `gui.py`            | the window: pages, bridge process, tray, settings, updates |
 | `theme.py`          | the look: palettes, a tiny anti-aliased rasteriser, and the ttk styles built from it |
 | `widgets.py`        | cards, switches, segmented controls, scrolling pages, the tester drawing |
+| `assets/`           | the logo shown in the window, one PNG per display scale. Made from `assets/app-icon.png` by `tools/make_icons.py`, which also writes `Switch2ProController.ico` |
 | `tray.py`           | pure-ctypes system tray icon, notifications, single-instance check |
 | `remap.py`          | button remapping: targets, presets, validation (no Windows calls; unit-tested) |
 | `settings.py`       | load/save `%APPDATA%\Switch2ProBridge\settings.json` |

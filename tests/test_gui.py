@@ -110,6 +110,15 @@ class WindowTests(GuiTestBase):
         self.assertEqual(set(app.w.pages), {key for key, _l, _i in gui.PAGES})
         self.assertTrue(app.status.connected)
 
+    def test_selftest_fails_when_a_build_lost_its_icon_or_logo(self):
+        app = self.make_app()
+        with mock.patch.object(gui, "_icon_path", return_value=None):
+            with self.assertRaisesRegex(RuntimeError, "Switch2ProController.ico"):
+                gui._selftest(app.root, app)
+        with mock.patch.object(gui.theming, "logo_sizes", return_value=[]):
+            with self.assertRaisesRegex(RuntimeError, "logo artwork"):
+                gui._selftest(app.root, app)
+
     def test_stretched_boxes_have_a_uniform_middle_and_keep_their_minimum_size(self):
         """A 9-slice image is enlarged by repeating its middle column and row, which is
         only right if the columns and rows around the middle are all the same."""

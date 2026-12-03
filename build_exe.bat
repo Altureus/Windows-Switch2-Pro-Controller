@@ -24,6 +24,7 @@ python -m PyInstaller --onefile --windowed --noconfirm --clean ^
   --paths procon2 ^
   --add-data "procon2/vendor/ViGEmClient.dll;vendor" ^
   --add-data "Switch2ProController.ico;." ^
+  --add-data "procon2/assets;assets" ^
   --add-data "THIRD_PARTY_NOTICES.md;." ^
   --collect-all bleak ^
   --collect-all winrt ^

@@ -5,7 +5,8 @@ theme.py -- the control panel's look: colours, fonts and a custom ttk theme.
 Everything is drawn at runtime with a tiny pure-Python anti-aliased rasteriser
 (rounded rectangles, circles and line strokes -> PNG -> tk.PhotoImage), so the
 app gets rounded cards, pill buttons, toggle switches and crisp icons at any
-display scale with NO third-party packages and NO image files to ship.
+display scale with NO third-party packages. The only image files are the app logo
+(procon2/assets, made from the artwork by tools/make_icons.py).
 
     theme = Theme(root, "dark", scale)     # builds shapes + ttk styles
     theme.c["accent"], theme.font("title"), theme.px(12)
@@ -16,6 +17,8 @@ that colour is known, because Tk draws opaque images far faster than soft-alpha 
 """
 import base64
 import math
+import os
+import re
 import struct
 import zlib
 
@@ -156,6 +159,13 @@ class Raster:
         self.w, self.h = max(1, int(width)), max(1, int(height))
         self.buf = [0.0] * (self.w * self.h * 4)     # straight (non-premultiplied) RGBA 0..1
 
+    @classmethod
+    def from_rgba(cls, width, height, data):
+        """A Raster holding existing pixels (RGBA bytes, row by row)."""
+        ras = cls(width, height)
+        ras.buf = [v / 255.0 for v in data[:ras.w * ras.h * 4]]
+        return ras
+
     def fill(self, sdf, color, alpha=1.0, box=None):
         r, g, b = (v / 255.0 for v in hex_rgb(color))
         x0, y0, x1, y1 = box or (0, 0, self.w, self.h)
@@ -283,6 +293,101 @@ class Raster:
 def png_size(data):
     """(width, height) of PNG bytes -- used by the tests."""
     return struct.unpack(">II", data[16:24])
+
+
+def read_png(data):
+    """Decode a PNG into (width, height, RGBA bytes).
+
+    Reads what tools/make_icons.py and ordinary image editors write for small artwork:
+    8 bits per channel, RGB or RGBA, not interlaced."""
+    if data[:8] != b"\x89PNG\r\n\x1a\n":
+        raise ValueError("not a PNG file")
+    pos, idat, head = 8, [], None
+    while pos + 8 <= len(data):
+        length, tag = struct.unpack_from(">I4s", data, pos)
+        body = data[pos + 8:pos + 8 + length]
+        pos += 12 + length
+        if tag == b"IHDR":
+            head = struct.unpack(">IIBBBBB", body)
+        elif tag == b"IDAT":
+            idat.append(body)
+        elif tag == b"IEND":
+            break
+    if head is None:
+        raise ValueError("PNG has no header")
+    width, height, depth, kind, _compression, _filter, interlace = head
+    if depth != 8 or kind not in (2, 6) or interlace:
+        raise ValueError("unsupported PNG (need 8-bit RGB or RGBA, not interlaced)")
+    bpp = 4 if kind == 6 else 3
+    stride = width * bpp
+    raw = zlib.decompress(b"".join(idat))
+    if len(raw) != (stride + 1) * height:
+        raise ValueError("PNG data is the wrong size")
+    rows, prev = [], bytes(stride)
+    for y in range(height):
+        start = y * (stride + 1)
+        method = raw[start]
+        line = bytearray(raw[start + 1:start + 1 + stride])
+        if method == 1:                                   # Sub
+            for i in range(bpp, stride):
+                line[i] = (line[i] + line[i - bpp]) & 255
+        elif method == 2:                                 # Up
+            for i in range(stride):
+                line[i] = (line[i] + prev[i]) & 255
+        elif method == 3:                                 # Average
+            for i in range(stride):
+                left = line[i - bpp] if i >= bpp else 0
+                line[i] = (line[i] + ((left + prev[i]) >> 1)) & 255
+        elif method == 4:                                 # Paeth
+            for i in range(stride):
+                a = line[i - bpp] if i >= bpp else 0
+                b = prev[i]
+                c = prev[i - bpp] if i >= bpp else 0
+                p = a + b - c
+                pa, pb, pc = abs(p - a), abs(p - b), abs(p - c)
+                line[i] = (line[i] + (a if pa <= pb and pa <= pc else b if pb <= pc else c)) & 255
+        elif method != 0:
+            raise ValueError("bad PNG filter")
+        prev = bytes(line)
+        rows.append(prev)
+    pixels = b"".join(rows)
+    if bpp == 3:
+        rgba = bytearray(b"\xff" * (width * height * 4))
+        rgba[0::4], rgba[1::4], rgba[2::4] = pixels[0::3], pixels[1::3], pixels[2::3]
+        pixels = bytes(rgba)
+    return width, height, pixels
+
+
+# ---------------------------------------------------------------------------
+# The app logo: artwork files, one per display scale (see tools/make_icons.py)
+# ---------------------------------------------------------------------------
+ASSETS = os.path.join(os.path.dirname(os.path.abspath(__file__)), "assets")
+_LOGO_FILE = re.compile(r"^logo-(\d+)\.png$")
+
+
+def logo_sizes(folder=None):
+    """The pixel sizes the logo artwork comes in, smallest first."""
+    try:
+        names = os.listdir(folder or ASSETS)
+    except OSError:
+        return []
+    return sorted(int(m.group(1)) for m in map(_LOGO_FILE.match, names) if m)
+
+
+def load_logo(size, folder=None):
+    """The logo artwork as a Raster: `size` px square, or the largest size we have that
+    still fits. None when there is no usable artwork (the caller draws a stand-in)."""
+    folder = folder or ASSETS
+    sizes = logo_sizes(folder)
+    if not sizes:
+        return None
+    best = max((s for s in sizes if s <= size), default=sizes[0])
+    try:
+        with open(os.path.join(folder, f"logo-{best}.png"), "rb") as f:
+            width, height, pixels = read_png(f.read())
+    except (OSError, ValueError, zlib.error, struct.error):
+        return None
+    return Raster.from_rgba(width, height, pixels)
 
 
 # ---------------------------------------------------------------------------
@@ -648,10 +753,15 @@ class Theme:
         ras["i_check_green"] = draw_icon("check", size, c["success"], 1.8)
         ras["i_chevron"] = draw_icon("chevron_down", px(14), c["muted"], 2.0)
 
-        # app logo: an accent tile with a white gamepad
+        # app logo: the artwork in procon2/assets; if it is missing, an accent tile with
+        # a white gamepad stands in
         for key, tile, radius, glyph, stroke in (("logo", 36, 10, 24, 1.7),
                                                  ("logo_big", 64, 18, 44, 1.6)):
             n = px(tile)
+            art = load_logo(n)
+            if art is not None:
+                ras[key] = art
+                continue
             shape = Raster(n, n).round_rect(0, 0, n, n, px(radius), c["accent"])
             shape.round_rect(0, 0, n, n / 2.0, px(radius), "#ffffff", 0.08)
             icon = draw_icon("gamepad", px(glyph), "#ffffff", stroke)

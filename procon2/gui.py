@@ -1520,7 +1520,13 @@ class App:
 
 
 def _selftest(root, app):
-    """Build every page in both themes; used by CI and `--selftest`."""
+    """Build every page in both themes and check the files the app ships with; used by
+    CI and `--selftest` (run against the built exe too, where a file can go missing)."""
+    missing = [name for name, found in (
+        ("Switch2ProController.ico", _icon_path()),
+        ("the logo artwork (assets/logo-N.png)", theming.logo_sizes())) if not found]
+    if missing:
+        raise RuntimeError("missing from this build: " + ", ".join(missing))
     for mode in ("light", "dark"):
         app.set_theme(mode)
         for key, _label, _icon in PAGES:
