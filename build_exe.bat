@@ -35,7 +35,8 @@ python -m PyInstaller --onefile --windowed --noconfirm --clean ^
   --hidden-import tray --hidden-import theme --hidden-import widgets ^
   --hidden-import settings --hidden-import remap --hidden-import status ^
   --hidden-import updates --hidden-import version --hidden-import tester ^
-  --hidden-import livestate ^
+  --hidden-import livestate --hidden-import usbip --hidden-import ns2pro ^
+  --hidden-import native ^
   procon2\gui.py
 if errorlevel 1 exit /b 1
 echo.

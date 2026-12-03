@@ -4,9 +4,10 @@ gui.py -- the control panel for the Switch 2 Pro Controller bridge.
 
 A small desktop app around the bridge (launch.py), in pure tkinter:
 
-  Home      start / stop, live status (controller, virtual pad, report rate, driver)
+  Home      start / stop, live status (controller, virtual pad, report rate, driver),
+            and what games see: an Xbox 360 pad or the Switch 2 Pro Controller itself
   Mapping   choose which Xbox control every button drives, stick dead zone, rumble
-  Tester    a live diagram of what games receive from the virtual Xbox 360 pad
+  Tester    a live picture of the controller, and what games receive from the Xbox pad
   Log       the bridge's activity log (copy / save / clear)
   Settings  start with Windows, start in the tray, theme, notifications, updates
   About     version, links, licenses
@@ -42,6 +43,7 @@ import remap  # noqa: E402
 import settings as settings_store  # noqa: E402
 import theme as theming  # noqa: E402
 import livestate  # noqa: E402
+import native  # noqa: E402
 import tray  # noqa: E402
 import updates  # noqa: E402
 from status import BridgeStatus  # noqa: E402
@@ -66,6 +68,26 @@ MODE_HELP = {
     "usb": "Wired only. Plug the controller in with a USB-C cable.",
     "bluetooth": "Wireless only. Turn the controller on; the first time, hold the sync "
                  "button until the lights chase so it pairs with this PC.",
+}
+
+
+OUTPUT_HELP = {
+    "xbox": "Works in every game that takes an Xbox controller. Buttons follow the "
+            "Mapping page.",
+    "native": "Windows sees the controller as itself, the same as on a USB cable, over "
+              "Bluetooth too. For Steam and other programs that know the Switch 2 Pro "
+              "Controller. Bluetooth needs the free usbip-win2 driver.",
+}
+HOME_SUBTITLE = {
+    "xbox": "Use your Switch 2 Pro Controller as an Xbox 360 controller in any PC game.",
+    "native": "Use your Switch 2 Pro Controller on this PC as itself, with or without "
+              "the cable.",
+}
+TESTER_HELP = {
+    "xbox": "The picture lights up the button you press. \u201cSent to games\u201d is "
+            "what comes out after your button mapping and dead zone.",
+    "native": "The picture lights up the button you press. In native mode games get the "
+              "controller exactly as it is.",
 }
 
 
@@ -126,6 +148,17 @@ def driver_installed():
     except FileNotFoundError:
         return False
     except OSError:
+        return None
+
+
+def usbip_installed():
+    """True / False if the usbip-win2 driver (native mode) is installed, None if we
+    can't tell (not on Windows)."""
+    if os.name != "nt":
+        return None
+    try:
+        return native.driver_installed()
+    except Exception:
         return None
 
 
@@ -238,11 +271,14 @@ class App:
         self.proc = None
         self.status = BridgeStatus()
         self.log_lines = collections.deque(maxlen=LOG_LIMIT)
-        self.problem = None               # "driver_missing" | "bleak_missing" | "steam"
+        self.problem = None               # a status.py problem code, shown as a banner
         self.pending_restart = False      # settings changed while the bridge runs
         self.update = None                # ("update"|"current"|"error", info)
         self.update_note = ""
         self.driver = driver_installed()
+        self.usbip = usbip_installed()    # the usbip-win2 driver, for native mode
+        self.usbip_busy = False           # its installer is being downloaded
+        self.download_driver = native.download_driver
         self.read_pad = None              # slot -> XInput state; made on first use
         self._pad_reader_tried = False
         self.live = None                  # livestate.Reader: what the controller is doing
@@ -285,6 +321,7 @@ class App:
         s = self.settings
         self.page = tk.StringVar(root, "home")
         self.mode_var = tk.StringVar(root, s["mode"])
+        self.output_var = tk.StringVar(root, s["output"])
         self.theme_var = tk.StringVar(root, s["theme"])
         self.layout_var = tk.StringVar(root, remap.preset_name(s["mapping"]))
         self.deadzone_var = tk.DoubleVar(root, round(s["deadzone"] * 100))
@@ -313,7 +350,10 @@ class App:
         self._refresh()
 
         self._log(f"{APP_NAME} {__version__} ready.", "app")
-        if self.driver is False:
+        if self._needs_usbip():
+            self._log("Native mode over Bluetooth needs the usbip-win2 driver, which is not "
+                      "installed. Install it from the Home page.", "warn")
+        elif self.driver is False and self.settings["output"] != "native":
             self._log("The ViGEmBus driver is not installed. Install it from the Home page "
                       "before starting the bridge.", "warn")
         if self.background:
@@ -416,7 +456,7 @@ class App:
     def _size_window(self):
         root, px = self.root, self.theme.px
         sw, sh = root.winfo_screenwidth(), root.winfo_screenheight()
-        w, h = min(px(1010), sw - px(60)), min(px(720), sh - px(110))
+        w, h = min(px(1010), sw - px(60)), min(px(770), sh - px(110))
         root.minsize(min(px(880), w), min(px(560), h))
         if not _restore_geometry(root):
             root.geometry(f"{w}x{h}+{max(0, (sw - w) // 2)}+{max(0, (sh - h) // 3)}")
@@ -424,8 +464,9 @@ class App:
     def _page_header(self, parent, title, subtitle):
         ui, px = self.ui, self.theme.px
         ui.label(parent, title, "title", surface="bg").pack(anchor="w")
-        ui.label(parent, subtitle, "body", "muted", surface="bg").pack(
-            anchor="w", pady=(px(2), px(16)))
+        sub = ui.label(parent, subtitle, "body", "muted", surface="bg")
+        sub.pack(anchor="w", pady=(px(2), px(16)))
+        return sub
 
     def _card(self, parent, title=None, description=None, pad=18, gap=14):
         ui, px = self.ui, self.theme.px
@@ -478,8 +519,7 @@ class App:
         ui, px, w = self.ui, self.theme.px, self.w
         page = ScrollPage(parent, self.theme)
         body = page.body
-        self._page_header(body, "Home", "Use your Switch 2 Pro Controller as an Xbox 360 "
-                                        "controller in any PC game.")
+        w.home_sub = self._page_header(body, "Home", HOME_SUBTITLE[self.settings["output"]])
 
         hero = ui.card(body, 20)
         hero.pack(fill="x", pady=(0, px(14)))
@@ -516,6 +556,15 @@ class App:
         w.mode_help = ui.label(conn, "", "small", "muted", wraplength=px(600))
         w.mode_help.pack(anchor="w")
 
+        out = self._card(body, "What games see")
+        seg = ui.segmented(out, self.output_var,
+                           [("xbox", "Xbox 360 controller"),
+                            ("native", "Switch 2 Pro Controller (native, beta)")],
+                           self._on_output)
+        seg.pack(anchor="w", pady=(px(10), px(8)))
+        w.output_help = ui.label(out, "", "small", "muted", wraplength=px(600))
+        w.output_help.pack(anchor="w")
+
         guide = self._card(body, "Using it in games", gap=0)
         w.guide = ui.label(guide, "", "small", "muted", wraplength=px(600))
         w.guide.pack(anchor="w", pady=(px(4), 0))
@@ -532,9 +581,14 @@ class App:
         self._page_header(body, "Mapping", "Choose which Xbox control each button on your "
                                            "controller drives.")
 
+        w.mapping_note = ui.banner(
+            body, "info", "i_info_accent", "Native mode passes the controller through",
+            "Games get the controller's own buttons and sticks, so the button mapping and "
+            "dead zone on this page apply in Xbox mode only. Rumble on or off still applies.")
         layout = ui.card(body)
         layout.pack(fill="x", pady=(0, px(14)))
         layout.columnconfigure(0, weight=1)
+        w.mapping_first = layout
         ui.label(layout, "Face button layout", "heading").grid(row=0, column=0, sticky="w")
         ui.label(layout, "Match labels: pressing A sends A.  Match positions: the bottom "
                          "button sends Xbox A, like on an Xbox controller.",
@@ -613,9 +667,8 @@ class App:
         w.tester_output = ui.label(card, "", "bold")
         w.tester_output.pack(anchor="w", pady=(px(6), 0))
         self._tester_output = None
-        ui.label(card, "The picture lights up the button you press. \u201cSent to games\u201d is "
-                       "what comes out after your button mapping and dead zone.", "small",
-                 "muted", wraplength=px(600)).pack(anchor="w", pady=(px(4), 0))
+        w.tester_help = ui.label(card, "", "small", "muted", wraplength=px(600))
+        w.tester_help.pack(anchor="w", pady=(px(4), 0))
         return page
 
     # ---- Log -------------------------------------------------------------
@@ -691,14 +744,21 @@ class App:
         ui.segmented(right, self.theme_var, [("system", "System"), ("light", "Light"),
                                              ("dark", "Dark")], self._on_theme).pack()
 
-        card = self._card(body, "Driver")
+        card = self._card(body, "Drivers")
         ui.frame(card).pack(pady=px(5))
-        row, right = ui.setting_row(card, "ViGEmBus virtual gamepad driver", "", first=True)
+        row, right = ui.setting_row(card, "ViGEmBus virtual gamepad driver (Xbox mode)", "",
+                                    first=True)
         w.driver_text = ui.label(row.winfo_children()[0], "", "small", "muted",
                                  wraplength=px(430))
         w.driver_text.pack(anchor="w", pady=(px(2), 0))
         w.driver_btn = ui.button(right, "Install driver", self.install_vigembus, "Plain")
         w.driver_btn.pack()
+        row, right = ui.setting_row(card, "usbip-win2 virtual USB driver (native mode)", "")
+        w.usbip_text = ui.label(row.winfo_children()[0], "", "small", "muted",
+                                wraplength=px(430))
+        w.usbip_text.pack(anchor="w", pady=(px(2), 0))
+        w.usbip_btn = ui.button(right, "Install driver", self.install_usbip, "Plain")
+        w.usbip_btn.pack()
 
         card = self._card(body, "Updates", gap=0)
         ui.frame(card).pack(pady=px(5))
@@ -728,9 +788,9 @@ class App:
         ui.label(card, APP_NAME, "big").grid(row=0, column=1, sticky="w")
         ui.label(card, f"Version {__version__}", "body", "muted").grid(
             row=1, column=1, sticky="w", pady=(px(2), px(8)))
-        ui.label(card, "A native Windows bridge that turns the Nintendo Switch 2 Pro Controller "
-                       "into a standard Xbox 360 controller for games and emulators, over USB "
-                       "or Bluetooth, with rumble.", "body", "muted",
+        ui.label(card, "A native Windows bridge for the Nintendo Switch 2 Pro Controller, over "
+                       "USB or Bluetooth, with rumble. Games see a standard Xbox 360 "
+                       "controller, or the Switch 2 Pro Controller itself.", "body", "muted",
                  wraplength=px(480)).grid(row=2, column=1, sticky="w")
         links = ui.frame(card)
         links.grid(row=3, column=1, sticky="w", pady=(px(16), 0))
@@ -741,7 +801,8 @@ class App:
 
         legal = self._card(body, "Licenses and credits", gap=0)
         ui.label(legal, "Released under the MIT License. Uses the ViGEmBus driver and "
-                        "ViGEmClient by Nefarius Software Solutions, and bleak for Bluetooth. "
+                        "ViGEmClient by Nefarius Software Solutions, bleak for Bluetooth, and "
+                        "for native mode the usbip-win2 driver (installed separately). "
                         "The Bluetooth protocol work builds on CareyScott/switch2controllerpc.",
                  "small", "muted", wraplength=px(600)).pack(anchor="w", pady=(px(4), px(8)))
         ui.label(legal, "This is an independent project. It is not affiliated with, endorsed "
@@ -772,16 +833,38 @@ class App:
     def running(self):
         return self.proc is not None and self.proc.poll() is None
 
+    def _output(self):
+        """What games see: the running bridge's output, else the saved choice."""
+        if self.running() and self.status.output:
+            return self.status.output
+        return self.settings["output"]
+
+    def _needs_usbip(self):
+        """Native mode is chosen, could use Bluetooth, and its driver is missing."""
+        return (self.usbip is False and self.settings["output"] == "native"
+                and self.settings["mode"] != "usb")
+
     def _state_summary(self):
         """(state, title, subtitle) for the hero card / tray."""
         st = self.status
+        native_mode = self._output() == "native"
         if not self.running():
+            if native_mode:
+                return ("stopped", "Bridge is stopped",
+                        "Press Start to connect your controller as a Switch 2 Pro Controller.")
             return ("stopped", "Bridge is stopped",
                     "Press Start to create the virtual Xbox 360 controller.")
         if self._stopping:
             return ("stopping", "Stopping…", "Removing the virtual controller.")
         if st.connected:
             how = "Bluetooth" if st.transport == "bluetooth" else "USB"
+            if native_mode and st.transport == "bluetooth":
+                return ("connected", "Controller connected",
+                        "Over Bluetooth. Windows sees a Switch 2 Pro Controller on a "
+                        "virtual USB cable.")
+            if native_mode:
+                return ("connected", "Controller connected",
+                        "Over USB. Windows uses the controller directly.")
             where = f" on XInput slot {st.slot}" if st.slot is not None else ""
             return ("connected", "Controller connected",
                     f"Over {how}. Games see an Xbox 360 controller{where}.")
@@ -801,6 +884,7 @@ class App:
         state, title, sub = self._state_summary()
         st = self.status
         running = state != "stopped"
+        native_mode = self._output() == "native"
         dot = {"stopped": "gray", "stopping": "amber", "waiting": "amber",
                "connected": "green"}[state]
         short = {"stopped": "Stopped", "stopping": "Stopping…",
@@ -833,6 +917,15 @@ class App:
             if st.slot is not None:
                 value.config(text=f"XInput {st.slot}")
                 subl.config(text="Xbox 360 controller")
+            elif native_mode and st.plugged:
+                value.config(text="Plugged in")
+                subl.config(text="Switch 2 Pro Controller")
+            elif native_mode and running and st.transport == "usb":
+                value.config(text="Not needed")
+                subl.config(text="The cable is native")
+            elif native_mode:
+                value.config(text="—")
+                subl.config(text="Plugged in when you start")
             else:
                 value.config(text="—")
                 subl.config(text="Created when you start")
@@ -844,16 +937,28 @@ class App:
                 value.config(text="—")
                 subl.config(text="Updates per second")
             value, subl = w.tiles["driver"]
-            if self.driver is True:
+            have = self.usbip if native_mode else self.driver
+            if have is True:
                 value.config(text="Ready", fg=c["success"])
-            elif self.driver is False:
+            elif have is False:
                 value.config(text="Not installed", fg=c["danger"])
             else:
                 value.config(text="Unknown", fg=c["text"])
-            subl.config(text="ViGEmBus")
+            subl.config(text="usbip-win2" if native_mode else "ViGEmBus")
 
+            w.home_sub.config(text=HOME_SUBTITLE[self.settings["output"]])
+            if not native_mode and not w.copy_device.winfo_manager():
+                w.copy_device.pack(anchor="w", pady=(self.theme.px(10), 0))
             w.mode_help.config(text=MODE_HELP[self.mode_var.get()])
-            if st.slot is not None:
+            w.output_help.config(text=OUTPUT_HELP[self.output_var.get()])
+            if native_mode:
+                w.guide.config(text=(
+                    "Steam and games built on SDL 3 know the Switch 2 Pro Controller and use "
+                    "it directly, with its own button names. Games that only take Xbox "
+                    "controllers will not see it: use Steam Input for those, or choose "
+                    "Xbox 360 controller above."))
+                w.copy_device.pack_forget()      # there is no XInput device to name
+            elif st.slot is not None:
                 w.guide.config(text=(
                     "Steam and most PC games pick the controller up automatically. In Dolphin, "
                     f"choose XInput/{st.slot}/Gamepad as the device, then click Refresh."))
@@ -879,6 +984,30 @@ class App:
                 w.tester_dot.config(image=on("dot_gray", "card"))
                 w.tester_status.config(text="Start the bridge to test your controller")
 
+        if hasattr(w, "tester_help"):
+            w.tester_help.config(text=TESTER_HELP["native" if native_mode else "xbox"])
+
+        if hasattr(w, "mapping_note"):
+            if self.settings["output"] == "native":
+                w.mapping_note.pack(fill="x", pady=(0, self.theme.px(14)),
+                                    before=w.mapping_first)
+            else:
+                w.mapping_note.pack_forget()
+
+        if hasattr(w, "usbip_text"):
+            if self.usbip_busy:
+                w.usbip_text.config(text="Downloading the installer…", fg=c["muted"])
+            elif self.usbip is True:
+                w.usbip_text.config(text="Installed and ready.", fg=c["success"])
+            elif self.usbip is False:
+                w.usbip_text.config(text="Not installed. Native mode needs it to plug the "
+                                         "controller in over Bluetooth.", fg=c["danger"])
+            else:
+                w.usbip_text.config(text="Needed for native mode over Bluetooth.",
+                                    fg=c["muted"])
+            w.usbip_btn.config(text="Reinstall driver" if self.usbip else "Install driver")
+            w.usbip_btn.state(["disabled"] if self.usbip_busy else ["!disabled"])
+
         if hasattr(w, "driver_text"):
             if self.driver is True:
                 w.driver_text.config(text="Installed and ready.", fg=c["success"])
@@ -901,9 +1030,12 @@ class App:
     def _render_banners(self):
         """Banners above the page: things the user should act on."""
         items = []
-        if self.driver is False:
+        if self.settings["output"] == "native":
+            if self._needs_usbip():
+                items.append(("usbip", self.usbip_busy))
+        elif self.driver is False:
             items.append(("driver",))
-        if self.problem and self.problem != "driver_missing":
+        if self.problem and self.problem not in ("driver_missing", "native_driver_missing"):
             items.append(("problem", self.problem))
         if self.pending_restart and self.running():
             items.append(("restart",))
@@ -924,6 +1056,17 @@ class App:
                 box = ui.banner(holder, "danger", "i_warning_red", "Driver needed",
                                 "Install the ViGEmBus driver once so the app can create the "
                                 "virtual controller.", actions)
+            elif kind == "usbip":
+                if item[1]:
+                    text = "Downloading the usbip-win2 installer (26 MB)…"
+                    actions = []
+                else:
+                    text = ("Native mode plugs the controller into Windows through the free "
+                            "usbip-win2 driver. Install it once, then press Start.")
+                    actions = [("Install driver", self.install_usbip, "Accent"),
+                               ("Use Xbox mode", lambda: self.set_output("xbox"), "Ghost")]
+                box = ui.banner(holder, "danger", "i_warning_red",
+                                "Driver needed for native mode", text, actions, wrap=390)
             elif kind == "problem":
                 title, text = {
                     "bleak_missing": ("Bluetooth support is missing",
@@ -931,6 +1074,14 @@ class App:
                     "steam": ("Steam is holding the controller",
                               "Close Steam (or turn off its Switch controller support), then "
                               "reconnect."),
+                    "native_port_busy": (
+                        "Native mode could not start",
+                        "Another program on this PC is using network port 3240, which the "
+                        "virtual USB cable needs. Close it, then press Start."),
+                    "native_attach_failed": (
+                        "The usbip-win2 driver did not take the controller",
+                        "If you have just installed the driver, restart Windows and try "
+                        "again. The Log page has the driver's own message."),
                 }.get(item[1], ("Something went wrong", "See the Log page for details."))
                 box = ui.banner(holder, "warning", "i_warning_amber", title, text,
                                 [("Dismiss", self._dismiss_problem, "Ghost")])
@@ -1022,7 +1173,8 @@ class App:
             self._log(f"Could not start the bridge: {e}", "err")
             self._refresh()
             return
-        self._log(f"Bridge started ({self.settings['mode']} mode).", "app")
+        native_note = ", native output" if self.settings["output"] == "native" else ""
+        self._log(f"Bridge started ({self.settings['mode']} mode{native_note}).", "app")
         threading.Thread(target=self._reader, args=(self.proc,), daemon=True).start()
         self._refresh()
 
@@ -1077,7 +1229,7 @@ class App:
         else:
             self._log(f"The bridge stopped unexpectedly (exit code {code}). "
                       "See the lines above for the reason.", "err")
-            if self.driver is False:
+            if self.driver is False and self.settings["output"] != "native":
                 self.problem = "driver_missing"
         self.pending_restart = False
         self._refresh()
@@ -1102,6 +1254,8 @@ class App:
             self.problem = ev[1]
             if ev[1] == "driver_missing":
                 self.driver = False
+            elif ev[1] == "native_driver_missing":
+                self.usbip = False
 
     def _notify(self, title, message):
         if not (self.tray and self.settings["notify_connection"]):
@@ -1132,6 +1286,16 @@ class App:
     def _on_mode(self):
         self.settings["mode"] = self.mode_var.get()
         self._save(affects_bridge=True)
+
+    def _on_output(self):
+        self.settings["output"] = self.output_var.get()
+        if self.settings["output"] == "native" and self.usbip is not True:
+            self.usbip = usbip_installed()
+        self._save(affects_bridge=True)
+
+    def set_output(self, name):
+        self.output_var.set(name)
+        self._on_output()
 
     def _on_theme(self):
         self.set_theme(self.theme_var.get())
@@ -1231,21 +1395,75 @@ class App:
             self._open(inst)
             self._driver_checked = 0.0
 
+    def _data_dir(self):
+        return (os.path.dirname(os.path.abspath(self.settings_file))
+                if self.settings_file else settings_store.app_dir())
+
+    def install_usbip(self):
+        """Fetch the usbip-win2 installer, which native.py checks against the exact
+        file this app was made for, and open it. The installer is the driver's own,
+        with its own pages and the Windows permission prompt."""
+        if self.usbip_busy:
+            return
+        self.usbip_busy = True
+        self._log(f"Downloading the usbip-win2 {native.DRIVER_VERSION} installer "
+                  "from its GitHub releases…", "app")
+        folder = os.path.join(self._data_dir(), "drivers")
+        fetch = self.download_driver
+
+        def work():
+            try:
+                return ("usbip_setup", fetch(folder), None)
+            except Exception as e:
+                return ("usbip_setup", None, str(e) or type(e).__name__)
+        self._refresh()
+        self._run_bg(work)
+
+    def _on_usbip_setup(self, path, error):
+        self.usbip_busy = False
+        if path:
+            self._log("Opening the usbip-win2 installer. Windows will ask for permission.",
+                      "app")
+            self._open(path)
+            self._driver_checked = 0.0
+        else:
+            self._log(error, "err")
+            self._log("Opening the driver's download page instead.", "app")
+            self._open_url(native.DRIVER_PAGE)
+        self._refresh()
+
     def _on_focus(self, event):
-        """Coming back from the driver installer: re-check without a button press."""
-        if event.widget is not self.root or self.driver is True:
+        """Coming back from a driver installer: re-check without a button press."""
+        if event.widget is not self.root:
+            return
+        want_vigem = self.driver is not True
+        want_usbip = self.usbip is not True and self.settings["output"] == "native"
+        if not (want_vigem or want_usbip):
             return
         now = time.monotonic()
         if now - self._driver_checked < 2.0:
             return
         self._driver_checked = now
-        state = driver_installed()
-        if state != self.driver:
-            self.driver = state
-            if state:
-                self._log("ViGEmBus driver detected.", "ok")
-                if self.problem == "driver_missing":
-                    self.problem = None
+        changed = False
+        if want_vigem:
+            state = driver_installed()
+            if state != self.driver:
+                self.driver = state
+                changed = True
+                if state:
+                    self._log("ViGEmBus driver detected.", "ok")
+                    if self.problem == "driver_missing":
+                        self.problem = None
+        if want_usbip:
+            state = usbip_installed()
+            if state != self.usbip:
+                self.usbip = state
+                changed = True
+                if state:
+                    self._log("usbip-win2 driver detected.", "ok")
+                    if self.problem == "native_driver_missing":
+                        self.problem = None
+        if changed:
             self._refresh()
 
     # ---- updates ---------------------------------------------------------
@@ -1483,6 +1701,8 @@ class App:
             self._on_autostart_done(ev[1], ev[2])
         elif kind == "update":
             self._on_update_result(ev[1], ev[2])
+        elif kind == "usbip_setup":
+            self._on_usbip_setup(ev[1], ev[2])
         elif kind == "stray":
             if ev[1] and not self.running():
                 self._log("A bridge already appears to be running in the background "
@@ -1572,6 +1792,11 @@ def _selftest(root, app):
         for key, _label, _icon in PAGES:
             app.show_page(key)
             root.update()
+    app.set_output("native")                     # native mode's own texts and notes
+    for key, _label, _icon in PAGES:
+        app.show_page(key)
+        root.update()
+    app.set_output("xbox")
     app._on_line("[ble-bridge] >>> In Dolphin, choose device  XInput/1/Gamepad  <<<")
     app._on_line("[ble-bridge] connected to AA:BB:CC:DD:EE:FF.")
     root.update()

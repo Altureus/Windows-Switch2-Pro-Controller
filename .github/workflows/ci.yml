@@ -88,3 +88,101 @@ jobs:
           name: Switch2ProBridge-setup
           path: dist/Switch2ProBridge-Setup-*.exe
           if-no-files-found: error
+
+  native:
+    # Plugs the virtual Switch 2 Pro Controller into a real Windows through the real
+    # usbip-win2 driver and checks Windows sees it. A kernel driver on a build
+    # machine may need a restart it cannot have, so this job informs and never gates.
+    name: Native mode with the usbip-win2 driver
+    runs-on: windows-latest
+    timeout-minutes: 30
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install the usbip-win2 driver
+        shell: pwsh
+        run: |
+          # the app's own download: the pinned release, checked against its SHA-256
+          $setup = python -c "import sys; sys.path.insert(0, 'procon2'); import native; print(native.download_driver('usbip-dl'))"
+          if ($LASTEXITCODE -ne 0 -or -not $setup) { throw "could not download usbip-win2" }
+          $setup = (Resolve-Path $setup).Path
+          "downloaded and checked: $setup"
+          $signature = Get-AuthenticodeSignature $setup
+          "signature: $($signature.Status), $($signature.SignerCertificate.Subject)"
+          if ($signature.Status -ne 'Valid') { throw "the installer's signature is not valid" }
+          $log = Join-Path $PWD usbip-install.log
+          $p = Start-Process $setup -ArgumentList '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', "/LOG=$log" -Wait -PassThru
+          "installer exit code: $($p.ExitCode)"
+          if (Test-Path $log) { Get-Content $log -Tail 12 }
+          $usbip = Join-Path $env:ProgramFiles 'USBip\usbip.exe'
+          if (-not (Test-Path $usbip)) { throw "usbip.exe was not installed" }
+          & $usbip --version
+          exit 0
+
+      - name: Plug the virtual controller in and check Windows sees it
+        run: python tools/check_native.py --trace
+
+      # The two SDL steps are a look, not a gate, and run only when the workflow is
+      # started by hand: SDL 3 is what Steam and many emulators read controllers with.
+      - name: Ask the standard SDL 3 build what it makes of the virtual controller
+        if: ${{ !cancelled() && github.event_name == 'workflow_dispatch' }}
+        continue-on-error: true
+        timeout-minutes: 5
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          New-Item -ItemType Directory -Force sdl-dl, sdl | Out-Null
+          $release = gh api "repos/libsdl-org/SDL/releases?per_page=40" | ConvertFrom-Json |
+            Where-Object { $_.tag_name -like 'release-3.*' -and -not $_.prerelease } | Select-Object -First 1
+          $asset = $release.assets | Where-Object { $_.name -like 'SDL3-*-win32-x64.zip' } | Select-Object -First 1
+          if (-not $asset) { "no SDL 3 release found"; exit 0 }
+          "SDL: $($release.tag_name), $($asset.name)"
+          $release.tag_name | Set-Content sdl-dl\tag.txt
+          Invoke-WebRequest $asset.browser_download_url -OutFile sdl-dl\sdl3.zip
+          Expand-Archive sdl-dl\sdl3.zip sdl -Force
+          $sdl = Get-ChildItem sdl -Recurse -Filter SDL3.dll | Select-Object -First 1
+          if (-not $sdl) { "no SDL3.dll in the release"; exit 0 }
+          $usb = (gh api repos/libusb/libusb/releases/latest | ConvertFrom-Json).assets |
+            Where-Object { $_.name -like 'libusb-*.7z' } | Select-Object -First 1
+          if ($usb) {
+            Invoke-WebRequest $usb.browser_download_url -OutFile sdl-dl\libusb.7z
+            7z x sdl-dl\libusb.7z -osdl-dl\libusb -y | Out-Null
+            $dll = Get-ChildItem sdl-dl\libusb -Recurse -Filter libusb-1.0.dll |
+              Where-Object { $_.FullName -match 'MS64\\dll' } | Sort-Object FullName -Descending | Select-Object -First 1
+            if ($dll) { Copy-Item $dll.FullName $sdl.DirectoryName; "libusb: $($usb.name), $($dll.FullName)" }
+          }
+          python tools/check_sdl.py $sdl.FullName
+          exit 0
+
+      - name: Build SDL 3 with libusb, as its Switch 2 driver needs, and ask again
+        if: ${{ !cancelled() && github.event_name == 'workflow_dispatch' }}
+        continue-on-error: true
+        timeout-minutes: 15
+        shell: pwsh
+        run: |
+          if (-not (Test-Path sdl-dl\tag.txt)) { "the step before did not get SDL"; exit 0 }
+          $tag = (Get-Content sdl-dl\tag.txt).Trim()
+          git clone --quiet --depth 1 --branch $tag https://github.com/libsdl-org/SDL.git sdl-src
+          $header = Get-ChildItem sdl-dl\libusb -Recurse -Filter libusb.h | Select-Object -First 1
+          $dll = Get-ChildItem sdl-dl\libusb -Recurse -Filter libusb-1.0.dll |
+            Where-Object { $_.FullName -match 'MS64\\dll' } | Sort-Object FullName -Descending | Select-Object -First 1
+          $lib = Join-Path $dll.DirectoryName 'libusb-1.0.lib'
+          "libusb header: $($header.FullName)"
+          "libusb import library: $lib  (there: $(Test-Path $lib))"
+          cmake -S sdl-src -B sdl-build -A x64 -DSDL_SHARED=ON -DSDL_STATIC=OFF -DSDL_TEST_LIBRARY=OFF -DSDL_TESTS=OFF -DSDL_EXAMPLES=OFF -DSDL_HIDAPI_LIBUSB=ON "-DLibUSB_INCLUDE_PATH=$($header.DirectoryName)" "-DLibUSB_LIBRARY=$lib" > sdl-configure.txt 2>&1
+          "cmake configure exit code: $LASTEXITCODE"
+          Select-String -Path sdl-configure.txt -Pattern 'usb|hidapi|error' | ForEach-Object { $_.Line } | Select-Object -First 40
+          cmake --build sdl-build --config Release --target SDL3-shared -- /m /nologo /v:m > sdl-build.txt 2>&1
+          "cmake build exit code: $LASTEXITCODE"
+          Get-Content sdl-build.txt -Tail 8
+          $built = Get-ChildItem sdl-build -Recurse -Filter SDL3.dll | Select-Object -First 1
+          if (-not $built) { "SDL did not build"; exit 0 }
+          Copy-Item $dll.FullName $built.DirectoryName
+          python tools/check_sdl.py $built.FullName
+          exit 0

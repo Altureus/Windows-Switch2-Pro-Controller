@@ -70,6 +70,8 @@ hid.HidD_GetAttributes.argtypes = [W.HANDLE, C.POINTER(HIDD_ATTRIBUTES)]
 hid.HidD_GetAttributes.restype = W.BOOLEAN
 hid.HidD_GetProductString.argtypes = [W.HANDLE, C.c_void_p, W.ULONG]
 hid.HidD_GetProductString.restype = W.BOOLEAN
+hid.HidD_GetSerialNumberString.argtypes = [W.HANDLE, C.c_void_p, W.ULONG]
+hid.HidD_GetSerialNumberString.restype = W.BOOLEAN
 hid.HidD_GetPreparsedData.argtypes = [W.HANDLE, C.POINTER(C.c_void_p)]
 hid.HidD_GetPreparsedData.restype = W.BOOLEAN
 hid.HidD_FreePreparsedData.argtypes = [C.c_void_p]
@@ -127,6 +129,9 @@ HIDP_STATUS_SUCCESS = 0x00110000
 
 VENDOR_NINTENDO = 0x057E
 PID_PROCON2 = 0x2069
+# Native mode's virtual controller has the same IDs as a real one; its serial
+# number starts with this (ns2pro.SERIAL), and a real one reports none.
+VIRTUAL_SERIAL = "S2PBRIDGE"
 
 
 def _read_str(getter, handle):
@@ -161,7 +166,8 @@ def enumerate_hid():
                 continue
             path = detail.DevicePath
             info = {"path": path, "vid": None, "pid": None, "usage_page": None,
-                    "usage": None, "in_len": None, "out_len": None, "product": ""}
+                    "usage": None, "in_len": None, "out_len": None, "product": "",
+                    "serial": ""}
             h = kernel32.CreateFileW(
                 path, 0, FILE_SHARE_READ | FILE_SHARE_WRITE, None, OPEN_EXISTING, 0, None)
             if h != INVALID_HANDLE_VALUE and h is not None:
@@ -172,6 +178,8 @@ def enumerate_hid():
                         info["vid"] = attrs.VendorID
                         info["pid"] = attrs.ProductID
                     info["product"] = _read_str(hid.HidD_GetProductString, h)
+                    if info["vid"] == VENDOR_NINTENDO:
+                        info["serial"] = _read_str(hid.HidD_GetSerialNumberString, h)
                     pp = C.c_void_p()
                     if hid.HidD_GetPreparsedData(h, C.byref(pp)):
                         try:
@@ -191,11 +199,13 @@ def enumerate_hid():
     return results
 
 
-def find_device(vid=VENDOR_NINTENDO, pid=PID_PROCON2):
-    """Return the first matching interface dict, or None."""
+def find_device(vid=VENDOR_NINTENDO, pid=PID_PROCON2, virtual=False):
+    """Return the first matching interface dict, or None. By default only a real
+    controller counts; virtual=True finds native mode's virtual one instead."""
     for d in enumerate_hid():
         if d["vid"] == vid and d["pid"] == pid:
-            return d
+            if d["serial"].startswith(VIRTUAL_SERIAL) == bool(virtual):
+                return d
     return None
 
 

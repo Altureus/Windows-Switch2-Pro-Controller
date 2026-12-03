@@ -69,6 +69,7 @@ class GuiTestBase(unittest.TestCase):
                   # no reader threads: tests feed bridge output in by hand
                   mock.patch.object(gui.threading, "Thread"),
                   mock.patch.object(gui, "driver_installed", return_value=True),
+                  mock.patch.object(gui, "usbip_installed", return_value=True),
                   mock.patch.object(gui.autostart, "is_installed", return_value=False),
                   mock.patch.object(gui.autostart, "_running_pids", return_value=[])):
             p.start()
@@ -96,6 +97,15 @@ class GuiTestBase(unittest.TestCase):
         root.update()
         return app
 
+    def start(self, app, lines=()):
+        """Press Start with a fake bridge process behind it."""
+        self.popen = mock.patch.object(gui.subprocess, "Popen",
+                                       side_effect=lambda *a, **k: FakeProc(lines))
+        popen = self.popen.start()
+        self.addCleanup(self.popen.stop)
+        app.start()
+        return popen
+
     def log(self, app):
         return app.log_text()
 
@@ -111,6 +121,7 @@ class WindowTests(GuiTestBase):
         self.assertEqual(app.theme.mode, "dark")
         self.assertEqual(set(app.w.pages), {key for key, _l, _i in gui.PAGES})
         self.assertTrue(app.status.connected)
+        self.assertEqual(app.settings["output"], "xbox")     # native mode was tried, then put back
 
     def test_selftest_fails_when_a_build_lost_its_icon_or_logo(self):
         app = self.make_app()
@@ -318,14 +329,6 @@ class CloseToTrayTests(GuiTestBase):
 
 
 class BridgeTests(GuiTestBase):
-    def start(self, app, lines=()):
-        self.popen = mock.patch.object(gui.subprocess, "Popen",
-                                       side_effect=lambda *a, **k: FakeProc(lines))
-        popen = self.popen.start()
-        self.addCleanup(self.popen.stop)
-        app.start()
-        return popen
-
     def test_start_command_follows_the_settings(self):
         app = self.make_app()
         app.mode_var.set("bluetooth")
@@ -443,6 +446,232 @@ class BridgeTests(GuiTestBase):
         self.assertIs(app.driver, False)
         self.assertEqual(app.w.tiles["driver"][0].cget("text"), "Not installed")
         self.assertEqual(app._banner_key[0], ("driver",))
+
+
+class NativeModeTests(GuiTestBase):
+    NATIVE_BLUETOOTH = (
+        "[launch] output: native (Windows sees a Switch 2 Pro Controller).",
+        "[launch] === No USB cable -> WIRELESS bridge (plug in to go wired). ===",
+        "[ble-bridge] creating virtual Switch 2 Pro Controller (native mode)...",
+        "[ble-bridge] virtual Switch 2 Pro Controller is plugged in and stays until you "
+        "close this.",
+        "[ble-bridge] connected to AA:BB:CC:DD:EE:FF.",
+        "[ble-bridge] >>> WIRELESS INPUT LIVE -- Windows sees a Switch 2 Pro Controller. <<<",
+        "[ble-bridge] live:   250 reports/s (1250 total)",
+    )
+    NATIVE_USB = (
+        "[launch] output: native (Windows sees a Switch 2 Pro Controller).",
+        "[launch] === USB cable present -> WIRED bridge (unplug to go wireless). ===",
+        "[bridge] native mode: Windows uses the controller on the cable as it is.",
+        "[bridge] attached to 'Switch 2 Pro Controller' (report len 64). Native mode.",
+    )
+
+    def no_usbip(self):
+        patcher = mock.patch.object(gui, "usbip_installed", return_value=False)
+        installed = patcher.start()
+        self.addCleanup(patcher.stop)
+        return installed
+
+    def banners(self, app):
+        return [item[0] for item in app._banner_key]
+
+    def test_xbox_is_the_default_and_the_choice_is_saved(self):
+        app = self.make_app()
+        self.assertEqual(app.output_var.get(), "xbox")
+        self.assertIn("Xbox 360 controller", app.w.home_sub.cget("text"))
+        app.set_output("native")
+        self.assertEqual(self.saved()["output"], "native")
+        self.assertFalse(app.pending_restart)                  # the bridge is not running
+        self.assertIn("as itself", app.w.home_sub.cget("text"))
+        self.assertIn("as a Switch 2 Pro Controller", app.w.hero_sub.cget("text"))
+        self.assertIn("usbip-win2", app.w.output_help.cget("text"))
+        self.assertEqual(app.w.tiles["driver"][1].cget("text"), "usbip-win2")
+        self.assertEqual(app.w.tiles["pad"][1].cget("text"), "Plugged in when you start")
+
+    def test_changing_it_while_running_asks_for_a_restart(self):
+        app = self.make_app()
+        self.start(app)
+        app.set_output("native")
+        self.assertTrue(app.pending_restart)
+        self.assertIn("restart", self.banners(app))
+        # the tiles keep describing the bridge that is running, an Xbox one
+        app._on_line("[ble-bridge] creating virtual Xbox 360 pad via ViGEmBus...")
+        self.assertEqual(app.w.tiles["driver"][1].cget("text"), "ViGEmBus")
+
+    def test_the_bridge_reads_the_choice_from_the_settings_file(self):
+        app = self.make_app()
+        app.set_output("native")
+        popen = self.start(app)
+        cmd = popen.call_args[0][0]
+        self.assertEqual(cmd[cmd.index("--config") + 1], self.settings_file)
+        self.assertEqual(self.saved()["output"], "native")
+        self.assertIn("Bridge started (auto mode, native output).", self.log(app))
+
+    def test_home_page_over_bluetooth(self):
+        app = self.make_app()
+        app.set_output("native")
+        self.start(app)
+        for line in self.NATIVE_BLUETOOTH:
+            app._on_line(line)
+        self.assertEqual(app.w.hero_title.cget("text"), "Controller connected")
+        self.assertIn("virtual USB cable", app.w.hero_sub.cget("text"))
+        self.assertEqual(app.w.tiles["pad"][0].cget("text"), "Plugged in")
+        self.assertEqual(app.w.tiles["pad"][1].cget("text"), "Switch 2 Pro Controller")
+        self.assertEqual(app.w.tiles["rate"][0].cget("text"), "250 Hz")
+        self.assertEqual(app.w.tiles["driver"][0].cget("text"), "Ready")
+        self.assertIn("Steam", app.w.guide.cget("text"))
+        self.assertNotIn("XInput", app.w.guide.cget("text"))
+        self.assertEqual(app.w.copy_device.winfo_manager(), "")       # no XInput name to copy
+        app._on_line("[ble-bridge] virtual pad removed.")
+        self.assertEqual(app.w.tiles["pad"][0].cget("text"), "—")
+
+    def test_home_page_on_a_cable(self):
+        app = self.make_app()
+        app.set_output("native")
+        self.start(app)
+        for line in self.NATIVE_USB:
+            app._on_line(line)
+        self.assertIn("Windows uses the controller directly", app.w.hero_sub.cget("text"))
+        self.assertEqual(app.w.tiles["pad"][0].cget("text"), "Not needed")
+        self.assertIn("Controller CONNECTED over USB (Switch 2 Pro Controller)", self.log(app))
+
+    def test_back_to_xbox_brings_the_xinput_parts_back(self):
+        app = self.make_app()
+        app.set_output("native")
+        app.set_output("xbox")
+        self.assertEqual(app.w.copy_device.winfo_manager(), "pack")
+        self.assertIn("Xbox 360", app.w.hero_sub.cget("text"))
+        self.assertEqual(app.w.tiles["driver"][1].cget("text"), "ViGEmBus")
+
+    def test_missing_driver_is_flagged_only_where_it_is_needed(self):
+        self.no_usbip()
+        app = self.make_app()
+        self.assertEqual(self.banners(app), [])                 # Xbox mode does not need it
+        app.set_output("native")
+        self.assertEqual(self.banners(app), ["usbip"])
+        self.assertEqual(app.w.tiles["driver"][0].cget("text"), "Not installed")
+        app.mode_var.set("usb")                                 # a cable is native by itself
+        app._on_mode()
+        self.assertEqual(self.banners(app), [])
+        app.mode_var.set("auto")
+        app._on_mode()
+        self.assertEqual(self.banners(app), ["usbip"])
+        app.set_output("xbox")                                  # the banner's second button
+        self.assertEqual(self.banners(app), [])
+
+    def test_missing_vigembus_is_not_flagged_in_native_mode(self):
+        with mock.patch.object(gui, "driver_installed", return_value=False):
+            app = self.make_app()
+            self.assertEqual(self.banners(app), ["driver"])
+            app.set_output("native")
+            self.assertEqual(self.banners(app), [])
+
+    def test_it_is_said_at_startup_too(self):
+        self.no_usbip()
+        with open(self.settings_file, "w", encoding="utf-8") as f:
+            json.dump({"output": "native"}, f)
+        app = self.make_app()
+        self.assertIn("needs the usbip-win2 driver", self.log(app))
+        self.assertEqual(self.banners(app), ["usbip"])
+
+    def test_install_downloads_the_checked_installer_and_opens_it(self):
+        self.no_usbip()
+        app = self.make_app()
+        app.set_output("native")
+        asked = []
+
+        def fetch(folder):
+            asked.append(folder)
+            return os.path.join(folder, "USBip-setup.exe")
+        app.download_driver = fetch
+        app._open = mock.Mock()
+        app.install_usbip()
+        self.assertTrue(app.usbip_busy)
+        self.assertEqual(app._banner_key[0], ("usbip", True))   # says it is downloading
+        app.install_usbip()                                      # a second click does nothing
+        app.pump()
+        self.assertEqual(asked, [os.path.join(self.tmp.name, "drivers")])
+        app._open.assert_called_once_with(os.path.join(self.tmp.name, "drivers",
+                                                       "USBip-setup.exe"))
+        self.assertFalse(app.usbip_busy)
+        self.assertIn("Opening the usbip-win2 installer", self.log(app))
+
+    def test_a_failed_download_points_to_the_drivers_page(self):
+        self.no_usbip()
+        app = self.make_app()
+        app.set_output("native")
+
+        def fetch(folder):
+            raise gui.native.NativeError("download_mismatch", "not the file this app expects")
+        app.download_driver = fetch
+        app._open = mock.Mock()
+        app._open_url = mock.Mock()
+        app.install_usbip()
+        app.pump()
+        app._open.assert_not_called()                            # nothing unknown is run
+        app._open_url.assert_called_once_with(gui.native.DRIVER_PAGE)
+        self.assertIn("not the file this app expects", self.log(app))
+        self.assertFalse(app.usbip_busy)
+        self.assertEqual(self.banners(app), ["usbip"])
+
+    def test_the_driver_is_noticed_when_you_come_back_from_its_installer(self):
+        missing = self.no_usbip()
+        app = self.make_app()
+        app.set_output("native")
+        self.assertEqual(self.banners(app), ["usbip"])
+        missing.return_value = True                              # the installer has run
+        app._driver_checked = 0.0
+        app._on_focus(mock.Mock(widget=app.root))
+        self.assertIs(app.usbip, True)
+        self.assertEqual(self.banners(app), [])
+        self.assertIn("usbip-win2 driver detected.", self.log(app))
+
+    def test_native_start_problems_are_explained(self):
+        app = self.make_app()
+        app.set_output("native")
+        self.start(app)
+        app._on_line("[ble-bridge] native mode cannot start (attach_failed): The usbip-win2 "
+                     "driver did not accept the controller: device busy")
+        self.assertEqual(app.problem, "native_attach_failed")
+        self.assertIn(("problem", "native_attach_failed"), app._banner_key)
+        app._on_line("[ble-bridge] native mode cannot start (port_busy): Another program is "
+                     "using network port 3240")
+        self.assertIn(("problem", "native_port_busy"), app._banner_key)
+        app._on_line("[ble-bridge] native mode cannot start (driver_missing): Native mode "
+                     "needs the usbip-win2 driver")
+        self.assertIs(app.usbip, False)
+        self.assertEqual(self.banners(app), ["usbip"])           # one banner, with the button
+
+    def test_mapping_page_says_what_does_not_apply(self):
+        app = self.make_app()
+        app.show_page("mapping")
+        self.assertEqual(app.w.mapping_note.winfo_manager(), "")
+        app.set_output("native")
+        self.assertEqual(app.w.mapping_note.winfo_manager(), "pack")
+        app.root.update()
+        self.assertLess(app.w.mapping_note.winfo_y(), app.w.mapping_first.winfo_y())
+        app.set_output("xbox")
+        self.assertEqual(app.w.mapping_note.winfo_manager(), "")
+
+    def test_tester_has_no_sent_to_games_line(self):
+        app = self.make_app()
+        app.set_output("native")
+        app.show_page("tester")
+        self.start(app)
+        for line in self.NATIVE_BLUETOOTH:
+            app._on_line(line)
+        app._tick_tester()
+        self.assertEqual(app.w.tester_status.cget("text"), "Live")
+        self.assertEqual(app.w.tester_output.cget("text"), "")
+        self.assertIn("exactly as it is", app.w.tester_help.cget("text"))
+
+    def test_settings_page_lists_both_drivers(self):
+        self.no_usbip()
+        app = self.make_app()
+        app.show_page("settings")
+        self.assertEqual(app.w.driver_text.cget("text"), "Installed and ready.")
+        self.assertIn("Not installed", app.w.usbip_text.cget("text"))
+        self.assertEqual(app.w.usbip_btn.cget("text"), "Install driver")
 
 
 class MappingTests(GuiTestBase):

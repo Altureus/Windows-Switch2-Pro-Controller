@@ -40,6 +40,16 @@ class SettingsTests(unittest.TestCase):
         self.assertEqual(s["mapping"]["B"], "A")
         self.assertNotIn("extra", s)
 
+    def test_output_is_xbox_unless_native_is_chosen(self):
+        self.assertEqual(settings.load(self.file)["output"], "xbox")
+        s = settings.load(self.file)
+        s["output"] = "native"
+        settings.save(s, self.file)
+        self.assertEqual(settings.load(self.file)["output"], "native")
+        s["output"] = "playstation"
+        settings.save(s, self.file)
+        self.assertEqual(settings.load(self.file)["output"], "xbox")
+
     def test_corrupt_file_gives_defaults(self):
         os.makedirs(os.path.dirname(self.file))
         with open(self.file, "w", encoding="utf-8") as f:

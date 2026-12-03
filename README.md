@@ -12,6 +12,9 @@ either browser-based (and drop when the tab loses focus) or flaky Bluetooth. As 
 as I can tell this is the only **native, USB-wired, self-waking** tool that presents
 it as a real driver-level Xbox pad.
 
+There is also a **native mode** (beta) in which games see the Switch 2 Pro Controller
+itself instead of an Xbox pad, over Bluetooth too. See [Native mode](#native-mode-beta-the-controller-as-itself).
+
 ![The control panel: Home page, dark theme](docs/screenshots/home-dark.png)
 
 ## What it does
@@ -69,7 +72,7 @@ Windows light/dark setting, scales with your display, and remembers its size and
 
 | Page | What it is for |
 |---|---|
-| **Home** | Start/Stop, live status (connected over USB or Bluetooth, XInput slot, report rate, driver), USB / Bluetooth / Automatic, and a one-click copy of the Dolphin device name. |
+| **Home** | Start/Stop, live status (connected over USB or Bluetooth, XInput slot, report rate, driver), USB / Bluetooth / Automatic, **what games see** (an Xbox 360 controller, or the Switch 2 Pro Controller itself), and a one-click copy of the Dolphin device name. |
 | **Mapping** | Choose which Xbox control every button drives, including the rear **GL/GR** paddles, **C** and **Capture**. Presets for *match labels* (A sends A) and *match positions* (bottom button sends A). Stick **dead zone** and a **rumble** on/off switch. |
 | **Tester** | A live picture of the controller: the button you press lights up and the sticks move, with a line underneath naming what games are being sent, so you can check the controller and your mapping without opening a game. |
 | **Log** | Everything the bridge reports, with timestamps. Every **connect and disconnect** is marked. Copy, save to a file, or clear. |
@@ -93,7 +96,8 @@ one-click **Restart** when the bridge is already running. The console bridge
 it, `--config FILE` uses another one).
 
 **Driver check.** If the ViGEmBus driver is missing the app says so up front and offers to
-run the bundled installer, instead of failing when you press Start.
+run the bundled installer, instead of failing when you press Start. In native mode it checks
+for the usbip-win2 driver instead and offers to download and open that one's installer.
 
 ## Autostart (optional)
 
@@ -129,6 +133,48 @@ same Dolphin setup, and **rumble works wirelessly too** (Dolphin → controller 
 BLE). The wireless path is the only piece that needs a Python package (`bleak`); the
 USB path stays zero-dependency.
 
+## Native mode (beta): the controller as itself
+
+By default games see an Xbox 360 pad. **Home → What games see → Switch 2 Pro Controller**
+switches to *native mode*: no Xbox pad is made, and Windows sees a Switch 2 Pro Controller.
+
+- **On a cable** the controller already is one, so the bridge only wakes it (it boots
+  asleep) and reads along so the Tester still works.
+- **Over Bluetooth** the bridge builds a copy of the wired controller in software
+  (`procon2/ns2pro.py`): the same USB IDs, the same two interfaces, the same input
+  reports and the same answers to the set-up commands. It plugs that copy into Windows
+  through the [usbip-win2](https://github.com/vadimgrn/usbip-win2) driver, over a USB/IP
+  connection that never leaves the PC (`procon2/usbip.py`, `127.0.0.1` only). Buttons,
+  sticks, motion and battery come from the real controller; rumble, the player lights and
+  the features a game switches on go back to it.
+
+Programs that know the Switch 2 Pro Controller (SDL 3 has a driver for it, which Steam and
+many emulators build on) can then use it with its own button names, the extra buttons (GL,
+GR, C) and motion. Games that only take Xbox controllers will not see it: use Steam Input for
+those, or stay in Xbox mode. The Mapping page's button layout and dead zone apply in Xbox
+mode only, because native mode passes the controller through as it is.
+
+**The driver.** Native mode over Bluetooth needs **usbip-win2** (free, BSD-2-Clause, a signed
+kernel driver). The app notices when it is missing, and its **Install driver** button
+downloads the usbip-win2 0.9.8.0 installer from that project's GitHub releases, checks it
+against the SHA-256 written into the app (`procon2/native.py`), and opens it. Anything
+that does not match is deleted, not run. Xbox mode does not need usbip-win2, and native mode
+does not need ViGEmBus.
+
+**What has been checked, and what has not.** On a Windows build machine with the real
+usbip-win2 driver and no controller, Windows lists the virtual controller as a HID game
+controller plus a WinUSB interface, its reports arrive 250 times a second, and rumble and
+commands go through (`tools/check_native.py`, which CI runs on every push). It has **not yet
+been tried with a real controller, with Steam or in a game**, which is why it is marked beta
+and Xbox mode stays the default.
+
+![Home page in native mode](docs/screenshots/home-native-dark.png)
+
+From the command line: `python procon2\launch.py --output native` (or `--output xbox`).
+
+If Steam is running it may take the controller's Bluetooth connection for itself (see
+Troubleshooting below); start the bridge first, or use the cable.
+
 ## How & why (deep dive)
 
 See [`procon2/README.md`](procon2/README.md) for the reverse-engineering notes: the report
@@ -142,6 +188,7 @@ python procon2\gui.py --selftest         # builds every page in both themes, the
 python tools\profile_ui.py              # times the window, each page and each kind of widget
 build_exe.bat                            # dist\Switch2ProBridge.exe (PyInstaller)
 python tools\check_exe.py                # runs the built exe's own self-test
+python tools\check_native.py             # native mode end to end (needs the usbip-win2 driver)
 iscc installer\Switch2ProBridge.iss      # dist\Switch2ProBridge-Setup-x.y.z.exe (Inno Setup 6)
 ```
 
@@ -176,6 +223,10 @@ here; Steam still grabs the BLE device, so for the wireless path it has to be cl
 - [ViGEmBus / ViGEmClient](https://github.com/nefarius/ViGEmBus) by Nefarius (MIT).
 - Wake + haptic protocol reverse-engineered with help from HandHeldLegend's ProCon2Tool
   and [`NSW2-controller-enabler`](https://github.com/ikz87/NSW2-controller-enabler).
+- Native mode plugs its virtual controller in through
+  [usbip-win2](https://github.com/vadimgrn/usbip-win2) (BSD-2-Clause, installed separately).
+  What the virtual controller says and answers follows published captures and notes on the
+  real one; see [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
 - **Bluetooth LE** protocol adapted from
   [`CareyScott/switch2controllerpc`](https://github.com/CareyScott/switch2controllerpc)
   by Scott Carey (MIT) — see [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
