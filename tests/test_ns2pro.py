@@ -508,6 +508,9 @@ class ThroughTheServerTests(unittest.TestCase):
         again = Client(self.server.port)
         self.addCleanup(again.close)
         self.assertEqual(again.attach()[0], 0)
+        deadline = time.monotonic() + 3                    # (the server answers the import
+        while len(heard) < 2 and time.monotonic() < deadline:   # first, then calls attached)
+            time.sleep(0.01)
         self.assertEqual(heard, [0, ns2pro.FEATURE_MOTION])
 
 
