@@ -142,6 +142,7 @@ class ReportTests(unittest.TestCase):
         self.assertEqual(ns2pro.COMMON_BUTTONS, table)
 
     def test_this_projects_own_reader_understands_report_09(self):
+        self.pad.report_id = ns2pro.REPORT_PRO
         for name in ns2pro.BUTTONS:
             self.pad.set_state([name], 0, 0, 0, 0)
             report = self.pad.report()
@@ -169,8 +170,15 @@ class ReportTests(unittest.TestCase):
         self.assertGreaterEqual(ns2pro.stick_raw(-1.0), centre[0] - below[0])
         self.assertEqual((ns2pro.stick_raw(9.0), ns2pro.stick_raw(-9.0)), (4095, 1))
 
+    def test_until_a_host_asks_it_sends_report_05_with_motion(self):
+        # so a program that only reads HID (Kaepora's own reader) gets motion too
+        self.assertEqual((self.pad.report_id, self.pad.feature_mask, self.pad.features),
+                         (ns2pro.REPORT_COMMON, ns2pro.FEATURE_MOTION, ns2pro.FEATURE_MOTION))
+        self.assertEqual(self.pad.report()[0], 0x05)
+
     def test_report_05(self):
         self.pad.report_id = ns2pro.REPORT_COMMON
+        self.pad.command(command(0x0C, 0x03))                    # every feature off
         self.pad.set_state({"B", "UP", "GL", "HOME"}, 0.0, 1.0, -1.0, 0.0)
         r = self.pad.report()
         self.assertEqual((len(r), r[0]), (64, 0x05))
@@ -178,7 +186,7 @@ class ReportTests(unittest.TestCase):
         self.assertEqual(mapping._unpack_12bit(r, 0x0B, 0x0C, 0x0D), (0x800, 4095))   # up is high
         self.assertEqual(mapping._unpack_12bit(r, 0x0E, 0x0F, 0x10), (1, 0x800))
         self.assertEqual(struct.unpack_from("<HB", r, 0x20), (3800, 0x20))             # battery
-        self.assertEqual(r[0x2B:0x3D], bytes(18))              # no motion until it is asked for
+        self.assertEqual(r[0x2B:0x3D], bytes(18))              # no motion while it is off
 
     def test_report_05_carries_the_controllers_battery_and_motion(self):
         self.pad.report_id = ns2pro.REPORT_COMMON
@@ -189,12 +197,14 @@ class ReportTests(unittest.TestCase):
         self.pad.set_state((), 0, 0, 0, 0, extra=bytes(bluetooth))
         r = self.pad.report()
         self.assertEqual(struct.unpack_from("<HB", r, 0x20), (4012, 0x34))
-        self.assertEqual(r[0x2B:0x3D], bytes(18))              # motion feature still off
+        self.assertEqual(r[0x2F:0x3D], bytes(range(0xA0, 0xAE)))   # motion is on from the start
+        self.assertEqual(struct.unpack_from("<I", r, 0x2B)[0], 1)   # its own steady clock
+        self.pad.command(command(0x0C, 0x05, bytes([0x04, 0, 0, 0])))   # a host turns it off
+        self.assertEqual(self.pad.report()[0x2B:0x3D], bytes(18))
         self.pad.command(command(0x0C, 0x02, bytes([0x27, 0, 0, 0])))
         self.pad.command(command(0x0C, 0x04, bytes([0x27, 0, 0, 0])))
         r = self.pad.report()
         self.assertEqual(r[0x2F:0x3D], bytes(range(0xA0, 0xAE)))
-        self.assertEqual(struct.unpack_from("<I", r, 0x2B)[0], 1)   # its own steady clock
 
     def test_clocks_step_by_one_report(self):
         self.pad.report_id = ns2pro.REPORT_COMMON
@@ -304,7 +314,10 @@ class CommandTests(unittest.TestCase):
     def test_features(self):
         heard = []
         self.pad.on_features = heard.append
-        self.ask(0x0C, 0x04, bytes([0x04, 0, 0, 0]))           # nothing is allowed yet
+        self.assertEqual((self.pad.feature_mask, self.pad.features), (0x04, 0x04))   # motion
+        self.ask(0x0C, 0x03)
+        self.assertEqual((self.pad.feature_mask, self.pad.features), (0, 0))
+        self.ask(0x0C, 0x04, bytes([0x04, 0, 0, 0]))           # nothing is allowed now
         self.assertEqual(self.pad.features, 0)
         self.ask(0x0C, 0x02, bytes([0x27, 0, 0, 0]))
         self.ask(0x0C, 0x04, bytes([0x23, 0, 0, 0]))
@@ -318,7 +331,7 @@ class CommandTests(unittest.TestCase):
         self.ask(0x0C, 0x03)
         self.assertEqual((self.pad.features, self.pad.feature_mask), (0, 0))
         self.assertEqual(self.pad.report(ns2pro.REPORT_PRO)[12], 0x30)
-        self.assertEqual(heard, [0x23, 0x27, 0x23, 0])
+        self.assertEqual(heard, [0, 0x23, 0x27, 0x23, 0])
         self.assertEqual(len(self.ask(0x0C, 0x01)), 12)
 
     def test_input_reports_can_be_stopped_and_chosen(self):
@@ -427,11 +440,13 @@ class ThroughTheServerTests(unittest.TestCase):
     def test_input_reports_arrive_every_four_milliseconds(self):
         self.pad.set_state({"A", "GL"}, 0.5, 0, 0, 0)
         first = self.host.read_in(ns2pro.EP_HID, 64)
-        self.assertEqual(mapping.parse(first).buttons, {"A", "GL"})
+        self.assertEqual((first[0], mapping.parse_any(first).buttons), (0x05, {"A", "GL"}))
         started = time.perf_counter()
-        counters = [self.host.read_in(ns2pro.EP_HID, 64)[1] for _ in range(50)]
+        # (report 0x05 counts in milliseconds, 4 a report)
+        counters = [struct.unpack_from("<I", self.host.read_in(ns2pro.EP_HID, 64), 1)[0] // 4
+                    for _ in range(50)]
         took = time.perf_counter() - started
-        self.assertEqual(counters, [(counters[0] + n) & 0xFF for n in range(50)])
+        self.assertEqual(counters, [counters[0] + n for n in range(50)])
         self.assertGreater(took, 0.15)                                       # not a flood
         self.assertLess(took, 1.0)                                           # nominally 0.2 s
 
@@ -439,7 +454,7 @@ class ThroughTheServerTests(unittest.TestCase):
         self.pad.set_state({"B"}, 0, 0, 0, 0)
         time.sleep(0.05)                               # nobody reading: these are dropped
         self.pad.set_state({"X"}, 0, 0, 0, 0)
-        self.assertEqual(mapping.parse(self.host.read_in(ns2pro.EP_HID, 64)).buttons, {"X"})
+        self.assertEqual(mapping.parse_any(self.host.read_in(ns2pro.EP_HID, 64)).buttons, {"X"})
 
     def test_a_command_and_its_reply(self):
         h = self.host
@@ -477,9 +492,26 @@ class ThroughTheServerTests(unittest.TestCase):
         self.addCleanup(again.close)
         self.assertEqual(again.attach()[0], 0)
         report = again.read_in(ns2pro.EP_HID, 64)
-        self.assertEqual((report[0], self.pad.features, self.pad.feature_mask), (0x09, 0, 0))
+        self.assertEqual((report[0], self.pad.features, self.pad.feature_mask), (0x05, 0x04, 0x04))
         with self.assertRaises(OSError):                   # and no stale reply is waiting
             again.read_in(ns2pro.EP_COMMAND, 64, timeout=0.1)
+
+    def test_a_new_host_brings_motion_back_on_the_real_controller(self):
+        heard = []
+        self.pad.on_features = heard.append
+        self.host.write(ns2pro.EP_COMMAND, command(0x0C, 0x03))           # this host: all off
+        self.host.read_in(ns2pro.EP_COMMAND, 64)
+        self.host.close()
+        deadline = time.monotonic() + 3
+        while self.server.attached and time.monotonic() < deadline:
+            time.sleep(0.01)
+        again = Client(self.server.port)
+        self.addCleanup(again.close)
+        self.assertEqual(again.attach()[0], 0)
+        deadline = time.monotonic() + 3                    # (the server answers the import
+        while len(heard) < 2 and time.monotonic() < deadline:   # first, then calls attached)
+            time.sleep(0.01)
+        self.assertEqual(heard, [0, ns2pro.FEATURE_MOTION])
 
 
 if __name__ == "__main__":

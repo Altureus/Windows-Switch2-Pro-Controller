@@ -201,12 +201,19 @@ def check_hid(pad):
         end = time.monotonic() + 5
         while time.monotonic() < end:
             report = hid.read_report(handle, 64, 500)
-            if report and mapping.parse(report).buttons == {"A", "GL", "C"}:
+            state = mapping.parse_any(report) if report else None
+            if state and state.buttons == {"A", "GL", "C"}:
                 break
-        state = mapping.parse(report) if report else None
-        check("input report 0x09 arrives with the buttons that are held",
-              bool(state) and report[0] == 0x09 and state.buttons == {"A", "GL", "C"},
+        state = mapping.parse_any(report) if report else None
+        check("input report 0x05 arrives with the buttons that are held, "
+              "with nothing asked over the command interface",
+              bool(state) and report[0] == 0x05 and state.buttons == {"A", "GL", "C"},
               repr(state) if state else "no report")
+
+        def number(report):                      # which report this is, counted from 0
+            if report[0] == 0x05:
+                return struct.unpack_from("<I", report, 1)[0] // 4     # milliseconds
+            return report[1]
 
         started, count, last, gaps = time.perf_counter(), 0, None, 0
         while time.perf_counter() - started < 2.0:
@@ -214,12 +221,26 @@ def check_hid(pad):
             if not report:
                 continue
             count += 1
-            if last is not None and report[1] != (last + 1) & 0xFF:
+            if last is not None and (number(report) - last) & 0xFF != 1:
                 gaps += 1
-            last = report[1]
+            last = number(report)
         rate = count / (time.perf_counter() - started)
         check("reports come at about 250 a second", 180 <= rate <= 300,
               f"{rate:.0f} a second, {gaps} out of order or missed")
+
+        # the controller's own motion bytes, as they arrive over Bluetooth
+        bluetooth = bytearray(63)
+        bluetooth[0x2E:0x3C] = bytes(range(0xA0, 0xAE))      # temperature, accel, gyro
+        pad.pad.set_state(set(), 0, 0, 0, 0, extra=bytes(bluetooth))
+        motion = None
+        end = time.monotonic() + 3
+        while time.monotonic() < end:
+            report = hid.read_report(handle, 64, 500)
+            if report and report[0] == 0x05 and report[0x2F:0x3D] == bytes(range(0xA0, 0xAE)):
+                motion = report
+                break
+        check("motion reaches a program that only reads HID", bool(motion),
+              "found in report 0x05" if motion else "not in the reports")
 
         heard = []
         pad.pad.on_rumble = lambda left, right: heard.append((left, right))
@@ -269,7 +290,7 @@ def check_vendor(pad):
               len(reply) == 80 and reply[16 + 0x28:16 + 0x31].hex() == "000880fff77f000880",
               f"{len(reply)} bytes")
 
-        ok, _n = vendor.write(0x02, command(0x03, 0x0A, bytes([0x05, 0, 0, 0])))
+        ok, _n = vendor.write(0x02, command(0x03, 0x0A, bytes([0x09, 0, 0, 0])))
         vendor.read(0x82)
         device = hid.find_device(virtual=True)
         handle = hid.open_for_read(device["path"]) if device else None
@@ -280,15 +301,15 @@ def check_vendor(pad):
                 end = time.monotonic() + 3
                 while time.monotonic() < end:
                     report = hid.read_report(handle, 64, 500)
-                    if report and report[0] == 0x05:
+                    if report and report[0] == 0x09:
                         switched = report
                         break
             finally:
                 hid.close(handle)
-        mask = struct.unpack_from("<I", switched, 5)[0] if switched else None
-        check("asking for report 0x05 switches the input reports",
-              mask == ns2pro.COMMON_BUTTONS["ZR"] | ns2pro.COMMON_BUTTONS["HOME"],
-              f"buttons {mask:#x}" if mask is not None else "no 0x05 report")
+        buttons = mapping.parse(switched).buttons if switched else None
+        check("asking for report 0x09 switches the input reports",
+              buttons == {"ZR", "HOME"},
+              f"buttons {sorted(buttons)}" if buttons is not None else "no 0x09 report")
     finally:
         vendor.close()
 

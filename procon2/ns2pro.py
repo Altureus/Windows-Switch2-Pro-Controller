@@ -30,6 +30,9 @@ Where it differs on purpose:
   * its WinUSB interface has its own interface GUID, for the same reason;
   * it starts sending input reports as soon as a host attaches (a real one waits
     to be woken), so programs that only read HID get input too;
+  * and those first reports are report 0x05 with motion on (STARTING_REPORT,
+    STARTING_FEATURES), so a program that only reads HID gets motion as well.
+    A program that sets the controller up (Steam, SDL) chooses for itself;
   * the sticks arrive already calibrated, so its "factory calibration" is the
     ideal one: centre 0x800, full travel.
 """
@@ -54,6 +57,10 @@ REPORT_INTERVAL = 0.004                  # the controller reports every 4 ms
 
 FEATURE_BUTTONS, FEATURE_STICKS, FEATURE_MOTION = 0x01, 0x02, 0x04
 FEATURE_MOUSE, FEATURE_RUMBLE, FEATURE_MAGNETOMETER = 0x10, 0x20, 0x80
+# What a host gets before it asks for anything. A real controller sends nothing
+# until a host sets it up; a program that only reads HID (Kaepora's own reader,
+# for one) never does, so it gets the report that carries motion, with motion on.
+STARTING_REPORT, STARTING_FEATURES = REPORT_COMMON, FEATURE_MOTION
 ACK = 0xF8
 
 COMMON_BUTTONS = mapping.COMMON_BUTTONS     # report 0x05's 32-bit button field
@@ -212,11 +219,11 @@ class VirtualPro(usbip.Device):
         self._sticks = (0.0, 0.0, 0.0, 0.0)
         self._extra = None
         self._ticker = None
-        # what the host has asked for
-        self.report_id = REPORT_PRO
+        # what the host has asked for (until it asks: STARTING_REPORT, _FEATURES)
+        self.report_id = STARTING_REPORT
         self.streaming = True
-        self.feature_mask = 0
-        self.features = 0
+        self.feature_mask = STARTING_FEATURES
+        self.features = STARTING_FEATURES
         self.leds = 0
         self.sent = 0                    # input reports delivered since the host attached
         # told about what the host wants done on the real controller (any thread)
@@ -278,8 +285,12 @@ class VirtualPro(usbip.Device):
 
     # ---- usbip.Device --------------------------------------------------------
     def attached(self, link):
-        self.report_id, self.streaming = REPORT_PRO, True
-        self.feature_mask = self.features = self.leds = 0
+        self.report_id, self.streaming = STARTING_REPORT, True
+        before = self.features
+        self.feature_mask = self.features = STARTING_FEATURES
+        self.leds = 0
+        if self.features != before and self.on_features:   # (a host before turned it off)
+            self._tell(self.on_features, self.features)
         self.sent = 0
         self.link = link
         self._ticker = threading.Thread(target=self._tick, args=(link,),

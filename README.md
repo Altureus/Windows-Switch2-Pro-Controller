@@ -157,6 +157,12 @@ all. For both kinds use Steam Input, or stay in Xbox mode. The Mapping page's bu
 and dead zone apply in Xbox mode only, because native mode passes the controller through as
 it is.
 
+A program can also read the virtual controller's HID reports directly without setting it up,
+as some emulators and ports do. Until a program asks for something else, the virtual
+controller sends report `0x05` with motion switched on, so such a program gets the gyro and
+accelerometer as well as the buttons and sticks. Steam and SDL set the controller up
+themselves and get what they ask for.
+
 **The driver.** Native mode over Bluetooth needs **usbip-win2** (free, BSD-2-Clause, a signed
 kernel driver). The app notices when it is missing, and its **Install driver** button
 downloads the usbip-win2 0.9.8.0 installer from that project's GitHub releases, checks it

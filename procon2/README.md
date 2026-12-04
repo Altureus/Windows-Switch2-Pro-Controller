@@ -65,7 +65,7 @@ and its sdist runs an interactive driver installer, so we bundle just its
 
 | File | Purpose |
 |---|---|
-| `ns2pro.py`         | the controller in software: its USB descriptors, input reports `0x09` and `0x05`, the set-up commands and their answers, rumble in |
+| `ns2pro.py`         | the controller in software: its USB descriptors, input reports `0x09` and `0x05` (`0x05` with motion until a host chooses), the set-up commands and their answers, rumble in |
 | `usbip.py`          | the device side of USB/IP (protocol 1.1.1), serving one virtual USB device on `127.0.0.1` |
 | `native.py`         | asks the usbip-win2 driver to plug the virtual controller in and out; downloads and checks the driver's installer |
 | `ble_bridge.py`     | in native mode feeds the virtual controller from Bluetooth and passes rumble, player lights and feature switches back |

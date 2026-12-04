@@ -336,6 +336,16 @@ class BridgeProfileTests(unittest.TestCase):
         self.assertEqual(ble_bridge._setting_commands(pad, sent), [
             (ble_bridge.COMMAND_LEDS, ble_bridge.SUB_SET_LEDS, bytes([0x03]) + bytes(7))])
 
+    def test_motion_is_asked_of_the_real_controller_before_any_host_asks(self):
+        # Kaepora's own reader only reads HID and never sets the controller up
+        import ble_bridge
+        import ble_connect as blec
+        import ns2pro
+        self.assertEqual(ble_bridge._setting_commands(ns2pro.VirtualPro(), {"features": 0, "leds": 0}), [
+            (blec.COMMAND_FEATURE, blec.SUB_FEATURE_INIT, bytes([0x04, 0, 0, 0])),
+            (blec.COMMAND_FEATURE, blec.SUB_FEATURE_ENABLE, bytes([0x04, 0, 0, 0])),
+        ])
+
     def test_bluetooth_bridge_says_why_native_mode_cannot_start(self):
         import asyncio
         import io
